@@ -1,4 +1,5 @@
 import json
+from http.server import ThreadingHTTPServer
 
 from popper_upgrade.models import serving_for
 from popper_upgrade.serving.fake import USAGE, FakeVllmServer
@@ -31,3 +32,13 @@ def test_fake_server_stops_cleanly():
     assert server.start() is True
     server.stop()
     server.stop()
+
+
+def test_fake_server_is_threaded():
+    server = FakeVllmServer("fake-model", 0, host="127.0.0.1")
+    server.port = 0
+    assert server.start() is True
+    try:
+        assert isinstance(server._fake, ThreadingHTTPServer)
+    finally:
+        server.stop()

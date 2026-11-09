@@ -182,6 +182,12 @@ def test_environment_overrides_change_only_memory_and_context(env, tmp_path, cap
     }
 
 
+def test_canary_difference_names_the_registry_value():
+    effective = {"gpu_memory_utilization": "0.9", "max_model_len": 8192, "extra_args": []}
+
+    assert "instead of 65536" in "\n".join(canary.differences(effective))
+
+
 def test_extra_arguments_from_the_environment_are_appended_and_listed(env, tmp_path, capsys, monkeypatch):
     monkeypatch.setenv(canary.EXTRA_ARGS_ENV, "--max-num-seqs 16")
 

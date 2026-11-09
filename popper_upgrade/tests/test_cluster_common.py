@@ -255,3 +255,55 @@ def test_experiment_job_exits_with_a_distinct_code_when_the_server_died(env, mon
 
     assert code == 4
     assert "no longer responding" in capsys.readouterr().out
+
+
+def test_experiment_job_passes_parallel_through(env, monkeypatch):
+    seen = {}
+    marker = object()
+    monkeypatch.setattr(common, "run_experiment", lambda *args, **kwargs: seen.update(kwargs))
+
+    common.run_experiment_job("spec.json", VLLM_MODEL["name"], env.snapshot, env.bundle, parallel=marker)
+
+    assert seen["parallel"] is marker
+    seen.clear()
+
+    common.run_experiment_job("spec.json", VLLM_MODEL["name"], env.snapshot, env.bundle)
+
+    assert seen["parallel"] is None
+
+
+def test_experiment_job_forwards_after_freeze_and_maps_failures_for_before_stop(env, monkeypatch):
+    from popper_upgrade.eval.run_experiment import ServerExited
+
+    seen = {}
+    marker = object()
+
+    def failing(error):
+        def run(*args, before_stop=None, after_freeze=None, **kwargs):
+            seen["after_freeze"] = after_freeze
+            try:
+                if error == "signal":
+                    signal.raise_signal(signal.SIGTERM)
+                if error is not None:
+                    raise error
+            except BaseException as e:
+                before_stop(e)
+                raise
+            before_stop(None)
+
+        return run
+
+    codes = []
+    for error in (None, ServerExited("gone"), ValueError("bad"), "signal"):
+        monkeypatch.setattr(common, "run_experiment", failing(error))
+        common.run_experiment_job(
+            "spec.json",
+            VLLM_MODEL["name"],
+            env.snapshot,
+            env.bundle,
+            before_stop=codes.append,
+            after_freeze=marker,
+        )
+
+    assert seen["after_freeze"] is marker
+    assert codes == [0, 4, 1, 128 + signal.SIGTERM]

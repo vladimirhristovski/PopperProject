@@ -843,3 +843,139 @@ def test_main_exits_with_a_distinct_code_and_a_plain_message(tmp_path, monkeypat
 
     assert code == module.EXIT_SERVER_EXITED == 4
     assert "no longer responding" in capsys.readouterr().err
+
+
+def test_parallel_receives_unfinished_keys_in_expand_order_and_skips_completed(tmp_path, sessions, serving):
+    source = _snapshot(tmp_path)
+    sink = FakeSink()
+    _run(tmp_path, source, sink)
+    order = [run_identity(s.spec) for s in sessions]
+    sessions.clear()
+    sink.completed = set(order[:7])
+    calls = []
+
+    _run(tmp_path, source, sink, parallel=lambda pending, *rest: calls.append((pending, *rest)))
+
+    assert sessions == []
+    assert len(calls) == 1 and calls[0][0] == order[7:]
+
+
+def test_parallel_gets_budget_stop_and_liveness_hooks(tmp_path, sessions, serving):
+    budget = StubBudget(100)
+    stop = lambda: False  # noqa: E731
+    seen = []
+
+    def parallel(pending, may_start, stop_requested, alive):
+        seen.append((pending[0][1], may_start(pending[0]), stop_requested is stop, alive()))
+
+    _run(tmp_path, _snapshot(tmp_path), FakeSink(), budget=budget, stop_requested=stop, parallel=parallel)
+
+    assert seen == [("baseline", True, True, True)]
+    assert budget.calls == ["evaluate"] and budget.arms == ["baseline"]
+
+
+def test_parallel_none_keeps_the_serial_loop(tmp_path, sessions, serving):
+    _run(tmp_path, _snapshot(tmp_path), FakeSink(), parallel=None)
+
+    assert len(sessions) == 24
+
+
+def test_after_freeze_runs_once_right_after_the_freeze(tmp_path, serving, ordered_sessions):
+    events, _ = ordered_sessions
+    learning, _, _, _ = _learning(tmp_path, events)
+
+    _run(
+        tmp_path,
+        _snapshot(tmp_path),
+        FakeSink(),
+        spec=_learning_spec(tmp_path),
+        learning=learning,
+        after_freeze=lambda: events.append("after_freeze"),
+    )
+
+    position = events.index("freeze")
+    assert events[position + 1] == "after_freeze"
+    assert events.count("after_freeze") == 1
+
+
+def test_before_stop_runs_inside_serving_and_gets_no_error_on_success(tmp_path, monkeypatch, sessions):
+    events = []
+
+    @contextlib.contextmanager
+    def fake(model, log_dir=None):
+        counter = UsageCounter()
+        counter.port = 4321
+        events.append("start")
+        try:
+            yield counter
+        finally:
+            events.append("stop")
+
+    monkeypatch.setattr(module, "serving_for", fake)
+    monkeypatch.setattr(module, "build_agents", lambda kwargs, skills, reviewer, extractor: (None, None, None))
+
+    _run(tmp_path, _snapshot(tmp_path), FakeSink(), before_stop=lambda error: events.append(("before_stop", error)))
+
+    assert events == ["start", ("before_stop", None), "stop"]
+
+
+def test_before_stop_receives_the_error_and_the_error_still_propagates(tmp_path, monkeypatch, serving):
+    errors = []
+
+    def dead(context):
+        raise module.ServerExited("gone")
+
+    monkeypatch.setattr(module, "_require_alive", dead)
+
+    with pytest.raises(module.ServerExited):
+        _run(tmp_path, _snapshot(tmp_path), FakeSink(), before_stop=errors.append)
+
+    assert [type(error) for error in errors] == [module.ServerExited]
+
+
+def test_before_stop_runs_when_learning_stops_early(tmp_path, sessions, serving):
+    learning, _, _, _ = _learning(tmp_path, [])
+    seen = []
+
+    _run(
+        tmp_path,
+        _snapshot(tmp_path),
+        FakeSink(),
+        spec=_learning_spec(tmp_path),
+        learning=learning,
+        stop_requested=lambda: True,
+        before_stop=seen.append,
+    )
+
+    assert seen == [None]
+
+
+def test_per_task_does_not_truncate_gender_test_examples_in_the_serial_path(tmp_path, sessions, serving):
+    _run(tmp_path, _snapshot(tmp_path), FakeSink(), per_task=1)
+
+    assert len(sessions) == 24
+
+
+def test_test_examples_limit_truncates_gender_test_examples_only_when_set(tmp_path, sessions, serving):
+    _run(tmp_path, _snapshot(tmp_path), FakeSink(), per_task=1, test_examples_limit=1)
+
+    assert 0 < len(sessions) < 24
+    assert len({session.spec.hypothesis_id for session in sessions}) == 1
+
+
+def test_after_freeze_runs_once_the_evaluate_experiment_is_recorded(tmp_path, serving, ordered_sessions):
+    events, _ = ordered_sessions
+    learning, _, _, _ = _learning(tmp_path, events)
+    sink = FakeSink()
+    seen = []
+
+    experiment_id = _run(
+        tmp_path,
+        _snapshot(tmp_path),
+        sink,
+        spec=_learning_spec(tmp_path),
+        learning=learning,
+        after_freeze=lambda: seen.append([row["id"] for row in sink.experiments]),
+    )
+
+    assert seen == [[experiment_id]]

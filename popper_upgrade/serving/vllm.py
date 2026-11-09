@@ -7,7 +7,9 @@ import sys
 import threading
 import time
 import urllib.request as _req
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from popper_upgrade.serving.usage import PROXY_TIMEOUT_S
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 
@@ -48,7 +50,7 @@ def make_proxy_handler(host, port):
             req.add_header("Content-Type", self.headers.get("Content-Type", "application/json"))
 
             try:
-                with _req.urlopen(req, timeout=300) as r:
+                with _req.urlopen(req, timeout=PROXY_TIMEOUT_S) as r:
                     resp_body = r.read()
                     status = r.status
                     ct = r.headers.get("Content-Type", "application/json")
@@ -86,6 +88,10 @@ def make_proxy_handler(host, port):
     return _ProxyHandler
 
 
+class _ThreadingProxyServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+
 class VllmServer:
     def __init__(self, model, port, host="localhost", proxy_port=None):
         self.model = model
@@ -97,7 +103,7 @@ class VllmServer:
         self.vllm_proc = None
 
     def start_proxy(self):
-        self._proxy_server = HTTPServer((self.host, self.proxy_port), self.proxy_handler)
+        self._proxy_server = _ThreadingProxyServer((self.host, self.proxy_port), self.proxy_handler)
         t = threading.Thread(target=self._proxy_server.serve_forever, daemon=True)
         t.start()
         print(f"Proxy started on port {self.proxy_port} → vLLM on port {self.port}")
@@ -191,6 +197,7 @@ NO_FLAG = "none"
 REVISION_FLAGS = ("--revision", "--tokenizer-revision")
 DEFAULT_FALLBACK = "run popper_upgrade.sif llama-anchor instead"
 STOP_GRACE_S = 60
+UPLOAD_TOKEN_ENV = "HF_UPLOAD_TOKEN"
 PROC_DIR = "/proc"
 
 
@@ -284,6 +291,7 @@ class ModelVllmServer(VllmServer):
         env["HF_TOKEN"] = HF_TOKEN
         env["HUGGING_FACE_HUB_TOKEN"] = HF_TOKEN
         env.pop("PYTHONPATH", None)
+        env.pop(UPLOAD_TOKEN_ENV, None)
         try:
             plan = plan_launch(self.launch, detect_vram_gb())
         except LaunchError as e:

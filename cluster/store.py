@@ -1,5 +1,6 @@
 import json
 import statistics
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -10,6 +11,7 @@ EXPERIMENTS = "experiments.jsonl"
 PLAN = "plan.json"
 LEARN = "learn"
 EVALUATE = "evaluate"
+STALE_MESSAGE = "the job stopped before this run finished"
 
 
 def now():
@@ -34,19 +36,43 @@ def merged_runs(directory):
     return merged
 
 
+def mark_runs_error(bundle, run_ids, message):
+    run_ids = list(run_ids)
+    if run_ids:
+        with (Path(bundle) / RUNS).open("a", encoding="utf-8") as handle:
+            for run_id in run_ids:
+                row = {"id": run_id, "status": "error", "error": message, "finished_at": now().isoformat()}
+                handle.write(json.dumps(row) + "\n")
+    return len(run_ids)
+
+
+def record_failed_run(bundle, key, message, experiment_id=None):
+    model, arm, task, hypothesis, replicate, permuted = key
+    stamp = now().isoformat()
+    row = {
+        "id": str(uuid.uuid4()),
+        "status": "error",
+        "error": message,
+        "environment": "cluster",
+        "created_at": stamp,
+        "finished_at": stamp,
+        "model_name": model,
+        "arm": arm,
+        "task": task,
+        "hypothesis": hypothesis,
+        "replicate": replicate,
+        "permuted": permuted,
+        **({"experiment_id": experiment_id} if experiment_id else {}),
+    }
+    Path(bundle).mkdir(parents=True, exist_ok=True)
+    with (Path(bundle) / RUNS).open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(row) + "\n")
+    return row["id"]
+
+
 def close_stale_runs(bundle):
     stale = [run_id for run_id, row in merged_runs(bundle).items() if row.get("status") == "running"]
-    if stale:
-        with (Path(bundle) / RUNS).open("a", encoding="utf-8") as handle:
-            for run_id in stale:
-                row = {
-                    "id": run_id,
-                    "status": "error",
-                    "error": "the job stopped before this run finished",
-                    "finished_at": now().isoformat(),
-                }
-                handle.write(json.dumps(row) + "\n")
-    return len(stale)
+    return mark_runs_error(bundle, stale, STALE_MESSAGE)
 
 
 def final_runs(bundle):

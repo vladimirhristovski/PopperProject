@@ -167,7 +167,7 @@
     "min_disk_gb": 60,
     "quantization": "none",
     "dtype": "bfloat16",
-    "max_model_len": 16384,
+    "max_model_len": 65536,
     "serving": {
       "weights_gb": 51.8,
       "kv_kb_per_token": 64,

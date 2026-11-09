@@ -5,9 +5,10 @@ import subprocess
 import urllib.request
 from pathlib import Path
 
-from cluster import fetch
+from cluster import fetch, resources
 from cluster.common import LOCAL_HOST, load_baseline
 from cluster.fetch import hf_home
+from cluster.resources import DEFAULT_WORKERS
 from popper_upgrade.models import ServingError, check_environment, serving_for
 from popper_upgrade.serving import logs
 from popper_upgrade.serving.vllm import DEFAULT_FALLBACK, LaunchError, plan_launch
@@ -131,6 +132,11 @@ def check_gpu(job):
     return _result("gpu", True, f"{name}, {vram_gb:.0f} GB")
 
 
+def check_resources(job, workers=DEFAULT_WORKERS):
+    plan = resources.plan_workers(workers)
+    return _result("resources", not plan.refuse, plan.message)
+
+
 def _existing_parent(path):
     path = Path(path).resolve()
     while not path.exists() and path != path.parent:
@@ -249,6 +255,7 @@ def check_model_answers(job, workdir=None):
 CHECKS = (
     (DRIVER_CHECK, "check_driver"),
     ("gpu", "check_gpu"),
+    ("resources", "check_resources"),
     ("memory", "check_gpu_memory"),
     ("token", "check_hf_token"),
     ("disk", "check_disk"),
@@ -266,7 +273,7 @@ def _run_check(name, function, *args):
         return _result(name, False, f"{type(e).__name__}: {e}")
 
 
-def run_preflight(job, workdir):
+def run_preflight(job, workdir, workers=DEFAULT_WORKERS):
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     checks = []
@@ -277,7 +284,7 @@ def run_preflight(job, workdir):
         if name == MODEL_CHECK and not all(check["ok"] for check in checks):
             checks.append(_result(name, False, "not tried because an earlier check failed"))
             continue
-        arguments = (job, workdir) if name == MODEL_CHECK else (job,)
+        arguments = {MODEL_CHECK: (job, workdir), "resources": (job, workers)}.get(name, (job,))
         checks.append(_run_check(name, globals()[function_name], *arguments))
     result = {"ok": all(check["ok"] for check in checks), "checks": checks}
     (workdir / "preflight.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

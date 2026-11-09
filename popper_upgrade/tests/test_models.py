@@ -376,7 +376,7 @@ def test_qwen_large_registry_entry_matches_the_checkpoint():
     weight_bytes = 55_563_006_776
 
     assert (model["backend"], model["environment"], model["served_model_id"]) == ("vllm", "cluster", "Qwen/Qwen3.8-27B")
-    assert (model["quantization"], model["dtype"], model["max_model_len"]) == ("none", "bfloat16", 16384)
+    assert (model["quantization"], model["dtype"], model["max_model_len"]) == ("none", "bfloat16", 65536)
     assert serving["kv_kb_per_token"] == kv_kb == 64
     assert serving["weights_gb"] == math.ceil(weight_bytes / 1024**3 * 10) / 10
     assert serving["gated"] is False
@@ -385,7 +385,7 @@ def test_qwen_large_registry_entry_matches_the_checkpoint():
     check_environment(model, "cluster")
 
     plan = vllm_module.plan_launch(model, 80.0)
-    assert (plan["max_model_len"], plan["quantization"], plan["dtype"]) == (16384, None, "bfloat16")
+    assert (plan["max_model_len"], plan["quantization"], plan["dtype"]) == (65536, None, "bfloat16")
     assert model["revision"] == "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"
     assert plan["args"] == [
         "--revision",
@@ -408,7 +408,7 @@ def test_qwen_large_turns_thinking_off_server_wide_and_per_request(monkeypatch):
     flag = command.index("--default-chat-template-kwargs")
     assert json.loads(command[flag + 1]) == {"enable_thinking": False}
     assert command[command.index("--dtype") + 1] == "bfloat16"
-    assert command[command.index("--max-model-len") + 1] == "16384"
+    assert command[command.index("--max-model-len") + 1] == "65536"
     assert "--quantization" not in command
     assert command[command.index("--revision") + 1] == model["revision"]
     assert command[command.index("--tokenizer-revision") + 1] == model["revision"]

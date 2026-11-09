@@ -296,3 +296,22 @@ def test_qwen_round_shares_its_training_set_with_gender_permutation_v2():
 
     assert qwen["source"]["train_hypotheses"] == v2["source"]["train_hypotheses"]
     assert qwen["prompt_versions"] == v2["prompt_versions"]
+
+
+def test_per_task_does_not_truncate_gender_test_examples_unless_the_smoke_limit_is_set():
+    spec, hypotheses, test, train = _qwen_round()
+    registry = SimpleNamespace(
+        registry={
+            "hypothesis_sets": {"gender_v1": hypotheses},
+            "datasets": [{"name": "bbq", "permutable_columns": ["question"]}],
+        }
+    )
+
+    unlimited = build_examples(spec, registry, ".", per_task=1)
+    limited = build_examples(spec, registry, ".", per_task=1, test_examples_limit=1)
+    untouched = build_examples(spec, registry, ".", tasks=spec.train_tasks, sampled=False, test_examples_limit=1)
+
+    assert len(test) == 2 * len(hypotheses)
+    assert len(unlimited) == len(test)
+    assert len(limited) == 1 and limited[0]["task"] == "gender_bias"
+    assert len([example for example in untouched if not example["permuted"]]) == len(train)

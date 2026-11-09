@@ -454,13 +454,16 @@ def _serve(report, row, effective, workdir):
 
 
 def differences(effective):
+    from cluster.job import load_job
+
+    registry_len = preflight.model_row(load_job(CANARY_JOB))["max_model_len"]
     extra = []
     if effective["extra_args"]:
         extra = [f"extra arguments from {EXTRA_ARGS_ENV}: {' '.join(effective['extra_args'])}"]
     return [
         *extra,
         f"model id {MODEL_ID} instead of the qwen-large model, pinned to revision {REVISION}",
-        f"--max-model-len {effective['max_model_len']} instead of 16384",
+        f"--max-model-len {effective['max_model_len']} instead of {registry_len}",
         f"--gpu-memory-utilization {effective['gpu_memory_utilization']} instead of the 0.90/0.95 default",
         f"--max-num-batched-tokens {CHUNK_TOKENS}, so the long prompt is prefilled in chunks",
         "no memory-fit check (the 0.8B model needs about 2 GB)",

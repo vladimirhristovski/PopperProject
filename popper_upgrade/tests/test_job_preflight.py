@@ -34,6 +34,8 @@ def healthy(monkeypatch, tmp_path):
     monkeypatch.setattr(preflight, "Embedder", FakeEmbedder)
     monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
     monkeypatch.delenv("POPPER_FAKE_BACKEND", raising=False)
+    monkeypatch.setattr(preflight.resources, "effective_cpus", lambda: 16)
+    monkeypatch.setattr(preflight.resources, "memory_limit_bytes", lambda: 64 * preflight.GB)
     monkeypatch.setattr(preflight.fetch, "download_model", lambda model_id, revision=None, say=print: Path("x"))
     return job
 
@@ -80,6 +82,7 @@ def test_all_checks_pass(healthy, answering, tmp_path):
     assert [check["name"] for check in result["checks"]] == [
         "driver",
         "gpu",
+        "resources",
         "memory",
         "token",
         "disk",
@@ -224,6 +227,13 @@ def _qwen_large():
     return next(model for model in json.loads(path.read_text(encoding="utf-8")) if model["name"] == "qwen-large")
 
 
+def test_job_snapshot_registry_matches_models_json():
+    path = Path(__file__).resolve().parents[2] / "cluster" / "jobs" / "qwen-large" / "snapshot.json"
+    shipped = json.loads(path.read_text(encoding="utf-8"))["models"]
+    row = next(m for m in shipped if m["name"] == "qwen-large")
+    assert row["max_model_len"] == _qwen_large()["max_model_len"] == 65536
+
+
 def test_qwen_image_refuses_a_driver_below_the_cuda_12_floor_and_names_the_fallback(
     healthy, answering, monkeypatch, tmp_path
 ):
@@ -274,7 +284,7 @@ def test_qwen_large_memory_check_fits_80_gb_and_names_the_fallback_on_40_gb(tmp_
     small = preflight.check_gpu_memory(job)
 
     assert fits["ok"] is True
-    assert "16384-token context" in fits["detail"]
+    assert "65536-token context" in fits["detail"]
     assert small["ok"] is False
     assert "40 GB" in small["detail"]
     assert "popper_upgrade.sif llama-anchor" in small["detail"]
@@ -535,3 +545,40 @@ def test_a_failed_launch_adds_the_new_vllm_log_error_to_the_detail(healthy, monk
     assert "CUDA out of memory" in detail
     assert "old failure" not in detail
     assert (work / "vllm.log").stat().st_size > size
+
+
+def test_resource_check_refuses_a_small_allocation_and_names_the_sbatch_lines(
+    healthy, answering, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(preflight.resources, "effective_cpus", lambda: 2)
+    monkeypatch.setattr(preflight.resources, "memory_limit_bytes", lambda: 8 * preflight.GB)
+
+    check = preflight.check_resources(healthy, workers=8)
+    result = preflight.run_preflight(healthy, tmp_path / "work", workers=8)
+
+    assert check["ok"] is False
+    assert all(line in check["detail"] for line in preflight.resources.REFUSAL_LINES)
+    assert result["ok"] is False
+    assert _check(result, "resources")["ok"] is False
+    stored = json.loads((tmp_path / "work" / "preflight.json").read_text(encoding="utf-8"))
+    assert "resources" in [entry["name"] for entry in stored["checks"]]
+    assert _check(result, "model_answers")["detail"] == "not tried because an earlier check failed"
+
+
+def test_resource_check_passes_a_single_worker_on_a_small_allocation(healthy, monkeypatch):
+    monkeypatch.setattr(preflight.resources, "effective_cpus", lambda: 2)
+    monkeypatch.setattr(preflight.resources, "memory_limit_bytes", lambda: 8 * preflight.GB)
+
+    check = preflight.check_resources(healthy, workers=1)
+
+    assert check["ok"] is True
+    assert check["name"] == "resources"
+
+
+def test_resource_check_reports_the_capped_worker_count(healthy, monkeypatch):
+    monkeypatch.setattr(preflight.resources, "effective_cpus", lambda: 12)
+
+    check = preflight.check_resources(healthy, workers=8)
+
+    assert check["ok"] is True
+    assert "5" in check["detail"]

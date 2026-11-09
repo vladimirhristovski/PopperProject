@@ -169,7 +169,7 @@ def job_env(monkeypatch, tmp_path):
     patch_agent_classes(monkeypatch, run_module)
     monkeypatch.setenv("POPPER_GIT_SHA", "placeholder")
     monkeypatch.delenv("POPPER_GIT_SHA")
-    for name in ("APPTAINER_CONTAINER", "SINGULARITY_CONTAINER", "HF_TOKEN"):
+    for name in ("APPTAINER_CONTAINER", "SINGULARITY_CONTAINER", "HF_TOKEN", "HF_UPLOAD_TOKEN"):
         monkeypatch.delenv(name, raising=False)
     job = write_job(tmp_path / "jobs" / "demo")
     return SimpleNamespace(

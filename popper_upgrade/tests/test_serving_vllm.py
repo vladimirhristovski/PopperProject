@@ -1,13 +1,19 @@
 import ast
+import json
 import os
+import socket
+import threading
 import time
+import urllib.request
 from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import popper_upgrade.serving.vllm as vllm_module
+from popper_upgrade.tests.fakes import FakeUpstream, post_chat
 
 BASELINE = Path(__file__).resolve().parents[2] / "baseline_experiment" / "test3_local.py"
 
@@ -22,7 +28,6 @@ ATTRIBUTES = {
 }
 NAMES = {"host": "LOCAL_HOST", "port": "LOCAL_PORT"}
 METHODS = {
-    "start_proxy": "start_proxy",
     "stop_proxy": "stop_proxy",
     "start": "start_vllm",
     "stop": "stop_vllm",
@@ -31,14 +36,17 @@ HANDLER_METHODS = ("log_message", "do_GET", "do_POST")
 
 
 class _Canonical(ast.NodeTransformer):
-    def __init__(self, names, attributes):
+    def __init__(self, names, attributes, literals=None):
         self._names = names
         self._attributes = attributes
+        self._literals = literals or {}
 
     def visit_Global(self, node):
         return None
 
     def visit_Name(self, node):
+        if node.id in self._literals:
+            return ast.copy_location(ast.Constant(value=self._literals[node.id]), node)
         return ast.copy_location(ast.Name(id=self._names.get(node.id, node.id), ctx=node.ctx), node)
 
     def visit_Attribute(self, node):
@@ -48,8 +56,8 @@ class _Canonical(ast.NodeTransformer):
         return node
 
 
-def _canonical(function, names, attributes, drop_self):
-    function = _Canonical(names, attributes).visit(deepcopy(function))
+def _canonical(function, names, attributes, drop_self, literals=None):
+    function = _Canonical(names, attributes, literals).visit(deepcopy(function))
     args = function.args.args[1:] if drop_self else function.args.args
     return ast.dump(ast.Module(body=function.body, type_ignores=[])), [arg.arg for arg in args]
 
@@ -81,7 +89,7 @@ def test_proxy_handler_methods_match_baseline(baseline_tree, copy_tree, name):
     baseline = _methods(_class(baseline_tree, "_ProxyHandler"))[name]
     copy = _methods(_class(copy_tree, "_ProxyHandler"))[name]
 
-    assert _canonical(copy, NAMES, {}, False) == _canonical(baseline, {}, {}, False)
+    assert _canonical(copy, NAMES, {}, False, {"PROXY_TIMEOUT_S": 300}) == _canonical(baseline, {}, {}, False)
 
 
 @pytest.mark.parametrize(("method", "function"), METHODS.items())
@@ -90,6 +98,98 @@ def test_server_methods_match_baseline(baseline_tree, copy_tree, method, functio
     copy = _methods(_class(copy_tree, "VllmServer"))[method]
 
     assert _canonical(copy, {}, ATTRIBUTES, True) == _canonical(baseline, {}, {}, False)
+
+
+def test_start_proxy_differs_from_baseline_only_in_server_class(baseline_tree, copy_tree):
+    baseline = _functions(baseline_tree)["start_proxy"]
+    copy = _methods(_class(copy_tree, "VllmServer"))["start_proxy"]
+
+    assert _canonical(copy, {"_ThreadingProxyServer": "HTTPServer"}, ATTRIBUTES, True) == _canonical(
+        baseline, {}, {}, False
+    )
+
+
+def test_proxy_server_is_threaded_and_daemonic():
+    assert issubclass(vllm_module._ThreadingProxyServer, ThreadingHTTPServer)
+    assert vllm_module._ThreadingProxyServer.daemon_threads is True
+
+
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def test_proxy_serves_requests_concurrently():
+    release = threading.Event()
+    both_arrived = threading.Event()
+    lock = threading.Lock()
+    arrived = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            with lock:
+                arrived.append(self.path)
+                if len(arrived) == 2:
+                    both_arrived.set()
+            release.wait(timeout=10)
+            body = json.dumps({"choices": []}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+    server = vllm_module.VllmServer("m", upstream.server_address[1], host="127.0.0.1", proxy_port=_free_port())
+    server.start_proxy()
+    statuses = []
+    clients = [
+        threading.Thread(target=lambda: statuses.append(bool(post_chat(server.proxy_port, {"messages": []}))))
+        for _ in range(2)
+    ]
+    try:
+        for client in clients:
+            client.start()
+        reached = both_arrived.wait(timeout=10)
+    finally:
+        release.set()
+        for client in clients:
+            client.join(timeout=10)
+        server.stop_proxy()
+        upstream.shutdown()
+        upstream.server_close()
+
+    assert reached
+    assert statuses == [True, True]
+
+
+def test_stock_proxy_upstream_timeout_comes_from_the_constant(monkeypatch):
+    upstream = FakeUpstream(b"{}")
+    seen = []
+    real = urllib.request.urlopen
+
+    def spy(request, *args, **kwargs):
+        if f":{upstream.port}/" in getattr(request, "full_url", ""):
+            seen.append(kwargs.get("timeout"))
+        return real(request, *args, **kwargs)
+
+    monkeypatch.setattr(vllm_module, "PROXY_TIMEOUT_S", 123.0)
+    monkeypatch.setattr(urllib.request, "urlopen", spy)
+    server = vllm_module.VllmServer("m", upstream.port, host="127.0.0.1", proxy_port=_free_port())
+    server.start_proxy()
+    try:
+        post_chat(server.proxy_port, {"messages": []})
+    finally:
+        server.stop_proxy()
+        upstream.close()
+
+    assert seen == [123.0]
 
 
 def test_default_proxy_port_follows_port():
@@ -336,3 +436,20 @@ def test_the_readiness_message_reports_the_time_waited(monkeypatch, tmp_path, ca
     out = capsys.readouterr().out
     assert f"vLLM did not start within {minutes} minutes." in out
     assert clock.now == minutes * 60
+
+
+def test_vllm_env_has_no_upload_token(monkeypatch):
+    seen = {}
+
+    class Dead:
+        def poll(self):
+            return 1
+
+    monkeypatch.setenv("HF_UPLOAD_TOKEN", "secret-token")
+    monkeypatch.setattr(vllm_module, "detect_vram_gb", lambda: 80.0)
+    server = vllm_module.ModelVllmServer("org/m", 8000, launch=_model())
+    monkeypatch.setattr(server, "_spawn", lambda cmd, env: seen.update(env=env) or Dead())
+
+    assert server.start() is False
+    assert "HF_UPLOAD_TOKEN" not in seen["env"]
+    assert "secret-token" not in seen["env"].values()

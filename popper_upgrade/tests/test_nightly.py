@@ -53,6 +53,7 @@ def clock(job_env, monkeypatch):
 
 
 def _night(env, clock, hours, job=None, **kwargs):
+    kwargs.setdefault("workers", 1)
     return job_module.run_job(
         job["dir"] if job else env.job_dir, env.workdir, skip_preflight=True, max_hours=hours, clock=clock, **kwargs
     )

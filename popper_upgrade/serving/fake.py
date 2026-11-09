@@ -1,6 +1,6 @@
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from popper_upgrade.serving.vllm import VllmServer
 
@@ -45,7 +45,7 @@ class FakeVllmServer(VllmServer):
         self._fake = None
 
     def start(self):
-        self._fake = HTTPServer((self.host, self.port), _FakeHandler)
+        self._fake = ThreadingHTTPServer((self.host, self.port), _FakeHandler)
         threading.Thread(target=self._fake.serve_forever, daemon=True).start()
         return True
 

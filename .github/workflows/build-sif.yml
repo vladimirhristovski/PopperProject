@@ -291,6 +291,45 @@ jobs:
           tail -n 1 output.txt | grep -F "PASS — run: singularity run --nv popper_qwen.sif"
           python3 -c "import json; d = json.load(open('canary.json')); assert d['verdict'] == 'PASS' and d['fake_backend'], d"
           ls -la
+      - name: Gate 9, parallel dry run with two workers
+        run: |
+          mkdir -p "${RUNNER_TEMP}/parallel"
+          cd "${RUNNER_TEMP}/parallel"
+          POPPER_FAKE_BACKEND=1 apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" --skip-preflight --replicates 1 --workers 2 | tee output.txt
+          if grep -F Traceback output.txt bundle/parts/*.log; then exit 1; fi
+          ls bundle/parts/*.log
+          python3 - <<'PY'
+          import json
+          def lines(name):
+              return [json.loads(line) for line in open("bundle/" + name) if line.strip()]
+          phases = {e["id"]: (e.get("spec") or {}).get("phase") or "evaluate" for e in lines("experiments.jsonl")}
+          merged = {}
+          for row in lines("runs.jsonl"):
+              merged[row["id"]] = {**merged.get(row["id"], {}), **row}
+          evaluate = [r for r in merged.values() if phases.get(r.get("experiment_id"), "evaluate") == "evaluate"]
+          ids = {r["id"] for r in evaluate}
+          assert len(ids) >= 2, len(ids)
+          unsettled = [r["id"] for r in evaluate if r.get("status") not in ("completed", "error")]
+          stale = [r["id"] for r in evaluate if r.get("error") == "the job stopped before this run finished"]
+          assert not unsettled and not stale, (unsettled, stale)
+          print(len(ids), "distinct evaluate runs recorded OK")
+          PY
+          ARCHIVE=$(ls popper_results_*.tar.gz)
+          tail -n 1 output.txt | grep -F "${ARCHIVE}"
+          tar -tzf "${ARCHIVE}" | grep -E '/resources.jsonl$'
+          ls -la
+      - name: Gate 10, sbatch template ships in the image
+        run: |
+          apptainer run popper_qwen.sif sbatch-template | tee sbatch_template.txt
+          grep -F '#SBATCH --mem=64G' sbatch_template.txt
+      - name: Gate 11, smoke run in fake mode
+        run: |
+          mkdir -p "${RUNNER_TEMP}/smoke"
+          cd "${RUNNER_TEMP}/smoke"
+          POPPER_FAKE_BACKEND=1 apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" smoke --skip-preflight | tee output.txt
+          grep -x 'SMOKE PASS' output.txt
+          if grep -F Traceback output.txt; then exit 1; fi
+          ls -la
       - name: Upload SIF to Hugging Face
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}

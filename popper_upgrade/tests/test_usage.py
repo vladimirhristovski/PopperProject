@@ -1,11 +1,13 @@
 import json
 import threading
 import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
 
-from popper_upgrade.serving.usage import UsageCounter, UsageProxy
+import popper_upgrade.serving.usage as usage_module
+from popper_upgrade.serving.usage import UsageCounter, UsageProxy, proxy_timeout_s
 from popper_upgrade.tests.fakes import FakeUpstream, post_chat
 
 
@@ -247,3 +249,28 @@ def test_calls_below_the_spend_limit_go_through(paid_proxy):
     post_chat(proxy.port, PAID_REQUEST)
 
     assert upstream.calls == 2
+
+
+def test_proxy_timeout_defaults_to_1800_and_reads_the_environment():
+    assert proxy_timeout_s({}) == 1800
+    assert proxy_timeout_s({"POPPER_PROXY_TIMEOUT_S": "42"}) == 42
+    assert proxy_timeout_s({"POPPER_PROXY_TIMEOUT_S": "bad"}) == 1800
+    assert proxy_timeout_s({"POPPER_PROXY_TIMEOUT_S": "0"}) == 1800
+
+
+def test_relay_upstream_timeout_comes_from_the_constant(make_proxy, monkeypatch):
+    upstream, proxy, _ = make_proxy(b"{}")
+    seen = []
+    real = urllib.request.urlopen
+
+    def spy(request, *args, **kwargs):
+        if f":{upstream.port}/" in getattr(request, "full_url", ""):
+            seen.append(kwargs.get("timeout"))
+        return real(request, *args, **kwargs)
+
+    monkeypatch.setattr(usage_module, "PROXY_TIMEOUT_S", 321.0)
+    monkeypatch.setattr(urllib.request, "urlopen", spy)
+
+    post_chat(proxy.port, {"messages": []})
+
+    assert seen == [321.0]

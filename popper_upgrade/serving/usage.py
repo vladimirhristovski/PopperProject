@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import threading
 import urllib.request
@@ -7,6 +8,19 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from popper_upgrade.serving.pricing import cost_usd, usage_parts, worst_case_cost
 
 LOCAL_HOST = "127.0.0.1"
+PROXY_TIMEOUT_ENV = "POPPER_PROXY_TIMEOUT_S"
+DEFAULT_PROXY_TIMEOUT_S = 1800.0
+
+
+def proxy_timeout_s(environ):
+    try:
+        value = float(environ.get(PROXY_TIMEOUT_ENV, DEFAULT_PROXY_TIMEOUT_S))
+    except ValueError:
+        return DEFAULT_PROXY_TIMEOUT_S
+    return value if value > 0 else DEFAULT_PROXY_TIMEOUT_S
+
+
+PROXY_TIMEOUT_S = proxy_timeout_s(os.environ)
 
 
 class UsageCounter:
@@ -147,7 +161,7 @@ def _make_handler(upstream, counter, rewrite_request, rewrite_response, headers)
             for name, value in headers.items():
                 req.add_header(name, value)
             try:
-                with urllib.request.urlopen(req, timeout=300) as r:
+                with urllib.request.urlopen(req, timeout=PROXY_TIMEOUT_S) as r:
                     resp_body = r.read()
                     status = r.status
                     resp_type = r.headers.get("Content-Type", "application/json")

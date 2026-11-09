@@ -1,0 +1,317 @@
+import contextlib
+import json
+import os
+import shutil
+import signal
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+
+from cluster import store
+from cluster.dispatch import Dispatcher, part_id
+from popper_upgrade.db import bundle as bundle_module
+from popper_upgrade.eval import learning as learning_module
+from popper_upgrade.serving import logs
+
+RUN_TIMEOUT_ENV = "POPPER_RUN_TIMEOUT_H"
+DEFAULT_RUN_TIMEOUT_H = 8
+PARTS_DIR = "parts"
+PULLED_DIR = "hf"
+TRAJECTORIES = "trajectories"
+SUFFIX = ".tar.gz"
+TIMEOUT_MESSAGE = "run exceeded the wall-time cap"
+ENDED_MESSAGE = "the worker ended before this run finished"
+ERROR_LOG_TAIL_BYTES = 2048
+UNREACHABLE_WARNING = (
+    "WARNING: Hugging Face cannot be reached and this work directory holds no learned library, so runs that "
+    "were already pushed online cannot be restored and may be redone."
+)
+MERGED = (
+    bundle_module.EXPERIMENTS,
+    bundle_module.RUN_SKILLS,
+    bundle_module.DESIGN_REVIEWS,
+    bundle_module.SKILL_DECISIONS,
+    bundle_module.CANDIDATE_SKILLS,
+    bundle_module.RUNS,
+)
+INHERITED = (bundle_module.MANIFEST, bundle_module.REGISTRY)
+LEARN_FILES = (*MERGED, *INHERITED, learning_module.FROZEN_SNAPSHOT, learning_module.FREEZE_INFO)
+HELD_SIGNALS = {signal.SIGTERM, signal.SIGINT}
+UNREADABLE = (ValueError, KeyError, OSError, EOFError, tarfile.TarError)
+
+
+@contextlib.contextmanager
+def _deferred_signals():
+    mask = getattr(signal, "pthread_sigmask", None)
+    if mask is None:
+        yield
+        return
+    previous = mask(signal.SIG_BLOCK, HELD_SIGNALS)
+    try:
+        yield
+    finally:
+        mask(signal.SIG_SETMASK, previous)
+
+
+def write_archive(out_path, fill):
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    temp = out_path.with_name(out_path.name + ".tmp")
+    with tarfile.open(temp, "w:gz") as tar:
+        fill(tar)
+    os.replace(temp, out_path)
+    return out_path
+
+
+def archive_part(part_dir, out_path):
+    part_dir = Path(part_dir)
+    return write_archive(out_path, lambda tar: tar.add(part_dir, arcname=part_dir.name))
+
+
+def learn_archive(bundle, out_path):
+    bundle = Path(bundle)
+
+    def fill(tar):
+        for name in LEARN_FILES:
+            if (bundle / name).is_file():
+                tar.add(bundle / name, arcname=name)
+
+    return write_archive(out_path, fill)
+
+
+def _count(runs, status):
+    return sum(1 for row in runs.values() if row.get("status") == status)
+
+
+def _settled(rows, held, directory, trajectories):
+    for row in rows:
+        before = held.get(row["id"])
+        won = before is not None and before.get("status") == "completed" and row.get("status") != "completed"
+        yield bundle_module._relocate_trajectory(before if won else row, directory, trajectories)
+
+
+def _foreign_runs(directory, held, experiments):
+    if experiments is None:
+        return set()
+    return {
+        run_id
+        for run_id, row in store.merged_runs(directory).items()
+        if run_id not in held and row.get("experiment_id") not in experiments
+    }
+
+
+def _drop_foreign(scratch, foreign, experiments):
+    print(f"warning: skipped {len(foreign)} rows of experiments this bundle does not know", file=sys.stderr)
+    for name in (bundle_module.RUN_SKILLS, bundle_module.DESIGN_REVIEWS):
+        rows = store.read_lines(scratch / name)
+        store.write_lines(scratch / name, (row for row in rows if row.get("run_id") not in foreign))
+    rows = store.read_lines(scratch / bundle_module.EXPERIMENTS)
+    store.write_lines(scratch / bundle_module.EXPERIMENTS, (row for row in rows if row["id"] in experiments))
+
+
+def merge_part(bundle, part, experiments=None):
+    bundle = Path(bundle)
+    bundle.mkdir(parents=True, exist_ok=True)
+    held = store.merged_runs(bundle)
+    scratch = Path(tempfile.mkdtemp(dir=bundle, prefix=".merge_"))
+    try:
+        with bundle_module._opened(part) as directory:
+            sources = [bundle, directory] if (bundle / bundle_module.MANIFEST).is_file() else [directory]
+            bundle_module.merge_parts(sources, scratch)
+            foreign = _foreign_runs(directory, held, experiments)
+            rows = (row for row in store.read_lines(scratch / bundle_module.RUNS) if row["id"] not in foreign)
+            store.write_lines(scratch / bundle_module.RUNS, _settled(rows, held, directory, bundle / TRAJECTORIES))
+            if foreign:
+                _drop_foreign(scratch, foreign, experiments)
+            for name in INHERITED:
+                if (directory / name).is_file() and not (bundle / name).is_file():
+                    shutil.copyfile(directory / name, bundle / name)
+            with _deferred_signals():
+                for name in MERGED:
+                    os.replace(scratch / name, bundle / name)
+            return _count(store.merged_runs(directory), "completed")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _part_ids(*directories):
+    return {path.name.removesuffix(SUFFIX) for directory in directories for path in Path(directory).glob(f"*{SUFFIX}")}
+
+
+def _merge_pulled(bundle, archive, experiments):
+    try:
+        merge_part(bundle, archive, experiments)
+    except UNREADABLE as error:
+        print(f"warning: skipped {Path(archive).name}: {error}", file=sys.stderr)
+        Path(archive).unlink(missing_ok=True)
+        return 0
+    return 1
+
+
+def _extract_learn(bundle, archive):
+    try:
+        bundle_module._safe_extract(archive, bundle)
+    except UNREADABLE as error:
+        print(f"warning: skipped {Path(archive).name}: {error}", file=sys.stderr)
+        Path(archive).unlink(missing_ok=True)
+
+
+def _frozen(bundle):
+    return (Path(bundle) / learning_module.FREEZE_INFO).is_file()
+
+
+def _pull(bundle, hf):
+    pulled = bundle / PULLED_DIR
+    if not _frozen(bundle):
+        archive = hf.pull_learn(pulled)
+        if archive is not None:
+            bundle.mkdir(parents=True, exist_ok=True)
+            _extract_learn(bundle, archive)
+        if not _frozen(bundle):
+            return 0
+    known = {row["id"] for row in store.read_lines(bundle / bundle_module.EXPERIMENTS)}
+    have = _part_ids(bundle / PARTS_DIR, pulled / hf.namespace / PARTS_DIR)
+    return sum(_merge_pulled(bundle, archive, known) for archive in hf.pull_missing(have, pulled))
+
+
+def restore(bundle, hf):
+    bundle = Path(bundle)
+    merged = 0
+    if hf.enabled:
+        if hf.reachable():
+            merged = _pull(bundle, hf)
+        elif not _frozen(bundle):
+            print(UNREACHABLE_WARNING, file=sys.stderr)
+    hf.enqueue_backlog(bundle / PARTS_DIR)
+    return merged
+
+
+def _discard(root, pid):
+    shutil.rmtree(root / pid, ignore_errors=True)
+    (root / f"{pid}.log").unlink(missing_ok=True)
+
+
+def _settle(bundle, hf, root, key, part_dir, failure):
+    pid = part_id(key)
+    archive = None
+    recorded = False
+    try:
+        if (part_dir / bundle_module.MANIFEST).is_file():
+            runs = store.merged_runs(part_dir)
+            recorded = bool(runs)
+            running = [run_id for run_id, row in runs.items() if row.get("status") == "running"]
+            if _count(runs, "completed"):
+                archive = archive_part(part_dir, root / f"{pid}{SUFFIX}")
+            merge_part(bundle, part_dir)
+            store.mark_runs_error(bundle, running, failure or ENDED_MESSAGE)
+    except UNREADABLE as error:
+        print(f"warning: the result of part {pid} could not be merged: {error}", file=sys.stderr)
+        if archive is not None:
+            archive.unlink(missing_ok=True)
+        archive = None
+        recorded = True
+    shutil.rmtree(part_dir, ignore_errors=True)
+    if archive is not None:
+        hf.enqueue("parts", pid, archive)
+    return recorded
+
+
+def _recover(bundle, hf, root, key):
+    pid = part_id(key)
+    if (root / pid).exists():
+        _settle(bundle, hf, root, key, root / pid, store.STALE_MESSAGE)
+    archive = root / f"{pid}{SUFFIX}"
+    if archive.is_file():
+        hf.enqueue("parts", pid, archive)
+    _discard(root, pid)
+
+
+def _evaluate_experiment(bundle):
+    rows = store.read_lines(Path(bundle) / store.EXPERIMENTS)
+    ids = [row["id"] for row in rows if (row.get("spec") or {}).get("phase") != store.LEARN]
+    return ids[-1] if ids else None
+
+
+def _lost_run(bundle, root, finished):
+    if finished.timed_out:
+        message = TIMEOUT_MESSAGE
+    else:
+        tail = logs.read_tail(root / f"{part_id(finished.key)}.log", ERROR_LOG_TAIL_BYTES)
+        message = (
+            f"the worker exited with code {finished.returncode} before recording a run; "
+            f"log tail: {tail.decode('utf-8', errors='replace').strip()}"
+        )
+    store.record_failed_run(bundle, finished.key, message, _evaluate_experiment(bundle))
+
+
+def build_parallel(
+    job,
+    bundle,
+    workdir,
+    workers,
+    hf,
+    library_path,
+    model_row,
+    upstream_port,
+    replicates=None,
+    per_task=None,
+    tasks=None,
+    dispatcher_options=None,
+):
+    bundle = Path(bundle)
+    root = bundle / PARTS_DIR
+    spec = (Path(job["dir"]) / job["spec"]).resolve()
+    timeout_s = float(os.environ.get(RUN_TIMEOUT_ENV, DEFAULT_RUN_TIMEOUT_H)) * 3600
+
+    def command_for(key, part_dir, log_path):
+        command = [
+            sys.executable,
+            "-m",
+            "cluster.worker",
+            "--spec",
+            str(spec),
+            "--model",
+            model_row["name"],
+            "--library",
+            str(Path(library_path).resolve()),
+            "--part-dir",
+            str(Path(part_dir).resolve()),
+            "--run-key",
+            json.dumps(list(key)),
+            "--upstream-port",
+            str(upstream_port),
+            "--environment",
+            "cluster",
+            "--log",
+            str(Path(log_path).resolve()),
+        ]
+        for flag, value in (("--replicates", replicates), ("--examples-per-task", per_task)):
+            if value is not None:
+                command += [flag, str(value)]
+        if tasks:
+            command += ["--tasks", ",".join(tasks)]
+        return command
+
+    def on_finished(finished):
+        failure = TIMEOUT_MESSAGE if finished.timed_out else None
+        if failure is None and finished.returncode:
+            failure = f"the worker exited with code {finished.returncode}"
+        if not _settle(bundle, hf, root, finished.key, finished.part_dir, failure):
+            _lost_run(bundle, root, finished)
+
+    def parallel(pending, may_start, stop_requested, alive):
+        keys = [tuple(key) for key in pending]
+        for key in keys:
+            _recover(bundle, hf, root, key)
+        dispatcher = Dispatcher(
+            workers, command_for, on_finished, root=root, **{"run_timeout_s": timeout_s, **(dispatcher_options or {})}
+        )
+        try:
+            return dispatcher.run(keys, may_start, stop_requested, alive)
+        finally:
+            for key in keys:
+                if (root / part_id(key)).exists():
+                    _settle(bundle, hf, root, key, root / part_id(key), store.STALE_MESSAGE)
+
+    return parallel

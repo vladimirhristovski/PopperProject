@@ -104,6 +104,16 @@ def _exit_code(guard):
     return 128 + guard.signum if guard.signum is not None else 0
 
 
+def _failure_code(error, guard):
+    if error is None:
+        return _exit_code(guard)
+    if isinstance(error, Interrupted):
+        return 128 + guard.signum
+    if isinstance(error, ServerExited):
+        return EXIT_SERVER_EXITED
+    return 1
+
+
 def run_model(model_name, snapshot_path, bundle_dir, arms=ARMS):
     try:
         config, snapshot, model, hypotheses = _prepare(model_name, snapshot_path)
@@ -156,6 +166,10 @@ def run_experiment_job(
     budget=None,
     library_from=None,
     log_dir=None,
+    parallel=None,
+    before_stop=None,
+    after_freeze=None,
+    test_examples_limit=None,
 ):
     try:
         config = _load_config()
@@ -199,6 +213,10 @@ def run_experiment_job(
                 budget=budget,
                 library=frozen,
                 log_dir=log_dir,
+                parallel=parallel,
+                before_stop=None if before_stop is None else lambda error: before_stop(_failure_code(error, guard)),
+                after_freeze=after_freeze,
+                test_examples_limit=test_examples_limit,
             )
         except ServerExited as e:
             print(f"ERROR: {e}")

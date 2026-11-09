@@ -5,10 +5,13 @@ import subprocess
 import sys
 import tarfile
 from collections import Counter
+from pathlib import Path
+
+import pytest
 
 import popper_upgrade.run as run_module
 from cluster import job as job_module
-from cluster import store
+from cluster import resources, store
 from popper_upgrade.serving import logs
 from popper_upgrade.skills.schema import Skill
 from popper_upgrade.tests.fakes import FakeExtractor, write_job
@@ -18,6 +21,7 @@ TOTAL_RUNS = 6
 
 def _run(env, **kwargs):
     kwargs.setdefault("skip_preflight", True)
+    kwargs.setdefault("workers", 1)
     return job_module.run_job(env.job_dir, env.workdir, **kwargs)
 
 
@@ -139,7 +143,7 @@ def test_sigterm_is_not_swallowed_by_agent_code(job_env, monkeypatch):
 
 
 def test_sigterm_while_checking_machine_runs_nothing(job_env, monkeypatch, capsys):
-    def interrupted(job, workdir):
+    def interrupted(job, workdir, workers=None):
         signal.raise_signal(signal.SIGTERM)
 
     monkeypatch.setattr(job_module.preflight_module, "run_preflight", interrupted)
@@ -226,7 +230,7 @@ def test_archive_layout_and_summary(job_env):
 
 
 def test_preflight_json_is_packed_when_checks_pass(job_env, monkeypatch):
-    def passing(job, workdir):
+    def passing(job, workdir, workers=None):
         result = {"ok": True, "checks": [{"name": "gpu", "ok": True, "detail": "fine"}]}
         (workdir / "preflight.json").write_text(json.dumps(result), encoding="utf-8")
         return result
@@ -239,7 +243,7 @@ def test_preflight_json_is_packed_when_checks_pass(job_env, monkeypatch):
 
 
 def test_failed_preflight_writes_no_archive_and_names_the_file(job_env, monkeypatch, capsys):
-    def failing(job, workdir):
+    def failing(job, workdir, workers=None):
         result = {"ok": False, "checks": [{"name": "gpu", "ok": False, "detail": "no NVIDIA GPU is visible"}]}
         (workdir / "preflight.json").write_text(json.dumps(result), encoding="utf-8")
         return result
@@ -257,7 +261,8 @@ def test_failed_preflight_writes_no_archive_and_names_the_file(job_env, monkeypa
     assert lines[-1].endswith("preflight.json")
 
 
-def test_finish_message_names_the_archive_and_has_no_upload_line(job_env, capsys):
+def test_finish_message_names_the_archive_and_has_no_upload_line(job_env, monkeypatch, capsys):
+    _fake_store(monkeypatch, [])
     assert _run(job_env) == 0
 
     archive = _latest_archive(job_env.workdir)
@@ -283,14 +288,14 @@ def test_default_job_is_the_only_one_installed(job_env, monkeypatch):
     monkeypatch.setattr(job_module, "JOBS_DIR", job_env.tmp_path / "jobs")
 
     assert job_module.list_jobs() == ["demo"]
-    assert job_module.run_job(None, job_env.workdir, skip_preflight=True) == 0
+    assert job_module.run_job(None, job_env.workdir, skip_preflight=True, workers=1) == 0
 
 
 def test_several_jobs_are_listed(job_env, monkeypatch, capsys):
     write_job(job_env.tmp_path / "jobs" / "other", name="other")
     monkeypatch.setattr(job_module, "JOBS_DIR", job_env.tmp_path / "jobs")
 
-    assert job_module.run_job(None, job_env.workdir, skip_preflight=True) == 2
+    assert job_module.run_job(None, job_env.workdir, skip_preflight=True, workers=1) == 2
 
     out = capsys.readouterr().out
     assert "demo" in out
@@ -301,14 +306,14 @@ def test_several_jobs_are_listed(job_env, monkeypatch, capsys):
 def test_no_jobs_is_reported(job_env, monkeypatch, capsys):
     monkeypatch.setattr(job_module, "JOBS_DIR", job_env.tmp_path / "nowhere")
 
-    assert job_module.run_job(None, job_env.workdir, skip_preflight=True) == 2
+    assert job_module.run_job(None, job_env.workdir, skip_preflight=True, workers=1) == 2
     assert "no job" in capsys.readouterr().out
 
 
 def test_unknown_job_name_is_refused(job_env, monkeypatch, capsys):
     monkeypatch.setattr(job_module, "JOBS_DIR", job_env.tmp_path / "jobs")
 
-    assert job_module.run_job("missing", job_env.workdir, skip_preflight=True) == 2
+    assert job_module.run_job("missing", job_env.workdir, skip_preflight=True, workers=1) == 2
     assert "no job called missing" in capsys.readouterr().out
 
 
@@ -328,15 +333,15 @@ def test_replicates_override_reaches_the_experiment(job_env):
 
 def test_main_parses_the_runscript_arguments(monkeypatch):
     calls = []
-    monkeypatch.setattr(job_module, "run_job", lambda *args: calls.append(args) or 0)
+    monkeypatch.setattr(job_module, "run_job", lambda *args, **kwargs: calls.append((*args, kwargs["workers"])) or 0)
 
     assert job_module.main(["run", "demo", "--skip-preflight", "--replicates", "1"]) == 0
     assert job_module.main(["run"]) == 0
     assert job_module.main(["run", "--max-hours", "2.5"]) == 0
     assert calls == [
-        ("demo", ".", True, 1, None, None),
-        (None, ".", False, None, None, None),
-        (None, ".", False, None, None, 2.5),
+        ("demo", ".", True, 1, None, None, 8),
+        (None, ".", False, None, None, None, 8),
+        (None, ".", False, None, None, 2.5, 8),
     ]
 
 
@@ -356,7 +361,7 @@ def test_two_phase_job_learns_freezes_and_evaluates(job_env, monkeypatch):
     skill = Skill("x", "compare groups", "template", "", "social science", "train one")
     job = _learning_job(job_env, monkeypatch, [skill])
 
-    assert job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True) == 0
+    assert job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True, workers=1) == 0
 
     archive = _latest_archive(job_env.workdir)
     experiments = {row["spec"]["phase"]: row for row in _lines(archive, "experiments.jsonl")}
@@ -382,7 +387,7 @@ def test_two_phase_job_learns_freezes_and_evaluates(job_env, monkeypatch):
 def test_empty_learned_library_is_flagged_and_evaluation_still_runs(job_env, monkeypatch):
     job = _learning_job(job_env, monkeypatch, [])
 
-    assert job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True) == 0
+    assert job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True, workers=1) == 0
 
     archive = _latest_archive(job_env.workdir)
     assert json.loads(_read(archive, "freeze.json"))["empty_library"] is True
@@ -398,11 +403,11 @@ def test_two_phase_job_resumes_without_relearning(job_env, monkeypatch):
     job = _learning_job(job_env, monkeypatch, [skill])
     _sigterm_at(job_env, len(TRAIN) + 2)
 
-    first = job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True)
+    first = job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True, workers=1)
 
     assert first == 128 + signal.SIGTERM
     job_env.popper.on_validate = None
-    assert job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True) == 0
+    assert job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True, workers=1) == 0
     trained = [hypothesis for hypothesis in job_env.popper.validations if hypothesis in TRAIN]
     assert sorted(trained) == sorted(TRAIN)
     archive = _latest_archive(job_env.workdir)
@@ -421,7 +426,7 @@ def test_library_from_skips_learning_and_evaluates_with_the_supplied_library(job
     meta = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
     (job_dir / "job.json").write_text(json.dumps({**meta, "library_from": "library.json"}), encoding="utf-8")
 
-    assert job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True) == 0
+    assert job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True, workers=1) == 0
 
     archive = _latest_archive(job_env.workdir)
     experiments = _lines(archive, "experiments.jsonl")
@@ -434,6 +439,7 @@ def test_library_from_skips_learning_and_evaluates_with_the_supplied_library(job
 
 
 def test_serving_failure_packs_a_diagnostics_archive_and_names_the_logs(job_env, monkeypatch, capsys):
+    _fake_store(monkeypatch, [])
     job_env.workdir.mkdir(parents=True)
     (job_env.workdir / "vllm.log").write_text("INFO starting\nRuntimeError: triton failed to compile\n")
     (job_env.workdir / "proxy.log").write_text("[proxy] POST failed\n")
@@ -453,7 +459,7 @@ def test_serving_failure_packs_a_diagnostics_archive_and_names_the_logs(job_env,
     assert archives[0].name in out[-1]
     with tarfile.open(archives[0]) as tar:
         names = {name.split("/", 1)[1] for name in tar.getnames() if "/" in name}
-    assert names == {"manifest.json", "vllm.log", "proxy.log", "preflight.json"}
+    assert names == {"manifest.json", "vllm.log", "proxy.log", "preflight.json", "resources.jsonl"}
     manifest = json.loads(_read(archives[0], "manifest.json"))
     assert manifest["diagnostics_only"] is True
     assert manifest["n_runs"] == 0
@@ -461,6 +467,7 @@ def test_serving_failure_packs_a_diagnostics_archive_and_names_the_logs(job_env,
 
 
 def test_diagnostics_archive_is_made_without_any_logs(job_env, monkeypatch, capsys):
+    _fake_store(monkeypatch, [])
     monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: 1)
 
     assert _run(job_env) == 1
@@ -481,3 +488,363 @@ def test_skipped_preflight_still_downloads_the_model_first(job_env, monkeypatch,
     assert "cannot reach Hugging Face" in capsys.readouterr().out
     assert job_env.popper.validations == []
     assert list(job_env.workdir.glob("popper_*.tar.gz")) == []
+
+
+class _Store:
+    def __init__(self, order, workdir, namespace, token=None, **kwargs):
+        self.order = order
+        self.namespace = namespace
+        self.token = token
+        self.enabled = True
+
+    def reachable(self):
+        return False
+
+    def enqueue(self, kind, name, path):
+        self.order.append(f"enqueue:{kind}")
+
+    def enqueue_backlog(self, directory):
+        self.order.append("backlog")
+
+    def flush(self, timeout=None):
+        self.order.append(f"flush:{timeout}")
+        return True
+
+    def close(self):
+        pass
+
+
+def _fake_store(monkeypatch, order):
+    monkeypatch.setenv("HF_UPLOAD_TOKEN", "secret-token-value")
+    monkeypatch.setattr(
+        job_module, "HfStore", lambda workdir, namespace, token=None, **kw: _Store(order, workdir, namespace, token)
+    )
+
+
+def _plan(requested, workers):
+    return resources.WorkerPlan(requested, workers, workers, 16, 64 * resources.GIB, False, "capped to three")
+
+
+def test_interrupt_packs_before_server_stop(job_env, monkeypatch):
+    order = []
+    original = job_module.pack_archive
+    monkeypatch.setattr(
+        job_module, "pack_archive", lambda *args, **kwargs: order.append("pack") or original(*args, **kwargs)
+    )
+    monkeypatch.setattr(job_env.server, "stop", lambda self: order.append("stop"))
+    _fake_store(monkeypatch, order)
+    _sigterm_at(job_env, 2)
+
+    code = _run(job_env)
+
+    assert code == 128 + signal.SIGTERM
+    assert order.index("pack") < order.index("stop")
+    assert order.count("pack") == 1
+    assert order[order.index("pack") :][:3] == ["pack", "enqueue:archives", "flush:10"]
+    assert order.index("flush:10") < order.index("stop")
+    manifest = json.loads(_read(_latest_archive(job_env.workdir), "manifest.json"))
+    assert manifest["exit_code"] == code
+
+
+def test_workers_one_is_the_unchanged_serial_path(job_env, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: seen.update(kwargs) or 1)
+    monkeypatch.setattr(job_module, "build_parallel", lambda *args, **kwargs: pytest.fail("built"))
+
+    _run(job_env, workers=1)
+
+    assert seen["parallel"] is None
+
+
+def test_more_workers_build_the_parallel_callable_from_the_plan(job_env, monkeypatch, capsys):
+    seen, built = {}, {}
+    marker = object()
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: seen.update(kwargs) or 1)
+    monkeypatch.setattr(
+        job_module, "build_parallel", lambda *args, **kwargs: built.update(args=args, kwargs=kwargs) or marker
+    )
+    monkeypatch.setattr(job_module, "plan_workers", lambda requested: _plan(requested, 3))
+
+    _run(job_env, workers=8, replicates=2, per_task=1)
+
+    snapshot = json.loads((Path(job_env.job_dir) / "snapshot.json").read_text(encoding="utf-8"))
+    args = built["args"]
+    assert seen["parallel"] is marker
+    assert args[3] == 3
+    assert args[4].namespace == snapshot["snapshot_id"]
+    assert Path(args[5]) == job_env.workdir.resolve() / "bundle" / "frozen_snapshot.json"
+    assert args[6]["name"] == snapshot["models"][0]["name"]
+    assert args[7] == snapshot["models"][0]["port"] + 1
+    assert (built["kwargs"]["replicates"], built["kwargs"]["per_task"]) == (2, 1)
+    assert "capped to three" in capsys.readouterr().out
+
+
+def test_library_from_is_the_worker_library(job_env, monkeypatch):
+    built = {}
+    meta_path = Path(job_env.job_dir) / "job.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta_path.write_text(json.dumps({**meta, "library_from": "library.json"}), encoding="utf-8")
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: 1)
+    monkeypatch.setattr(job_module, "build_parallel", lambda *args, **kwargs: built.update(args=args))
+    monkeypatch.setattr(job_module, "plan_workers", lambda requested: _plan(requested, 2))
+
+    _run(job_env, workers=2)
+
+    assert Path(built["args"][5]) == Path(job_env.job_dir).resolve() / "library.json"
+
+
+def test_no_token_warns_loudly_in_finish_message(job_env, capsys, monkeypatch):
+    monkeypatch.delenv("HF_UPLOAD_TOKEN", raising=False)
+
+    assert _run(job_env) == 0
+
+    out = capsys.readouterr().out
+    assert out.count(job_module.NO_TOKEN_WARNING) == 2
+    assert out.strip().splitlines()[-1].endswith(_latest_archive(job_env.workdir).name)
+    assert out.index(job_module.NO_TOKEN_WARNING) < out.index("Part 1")
+
+
+def test_a_token_means_no_warning(job_env, capsys, monkeypatch):
+    order = []
+    _fake_store(monkeypatch, order)
+
+    assert _run(job_env) == 0
+
+    out = capsys.readouterr().out
+    assert job_module.NO_TOKEN_WARNING not in out
+    assert "secret-token-value" not in out
+    assert order.count("enqueue:archives") == 1
+
+
+def test_resources_jsonl_is_packed_in_archive_and_diagnostics(job_env, monkeypatch):
+    assert _run(job_env) == 0
+
+    lines = _read(_latest_archive(job_env.workdir), "resources.jsonl").splitlines()
+    assert lines and all("ts" in json.loads(line) for line in lines)
+
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: 1)
+    other = job_env.workdir.parent / "work2"
+
+    assert job_module.run_job(job_env.job_dir, other, skip_preflight=True, workers=1) == 1
+
+    diagnostics = sorted(other.glob("popper_diagnostics_*.tar.gz"))[-1]
+    assert _read(diagnostics, "resources.jsonl").strip()
+
+
+def test_cli_accepts_workers(monkeypatch):
+    calls = []
+    monkeypatch.setattr(job_module, "run_job", lambda *args, **kwargs: calls.append(kwargs) or 0)
+
+    assert job_module.main(["run", "--workers", "3"]) == 0
+
+    assert calls == [{"workers": 3}]
+
+
+def _resources_only(job, workdir, workers=resources.DEFAULT_WORKERS):
+    check = job_module.preflight_module.check_resources(job, workers)
+    result = {"ok": check["ok"], "checks": [check]}
+    (workdir / "preflight.json").write_text(json.dumps(result), encoding="utf-8")
+    return result
+
+
+def _nine_cpu_allocation(monkeypatch):
+    monkeypatch.setattr(job_module.preflight_module, "run_preflight", _resources_only)
+    monkeypatch.setattr(job_module.preflight_module.resources, "effective_cpus", lambda: 9)
+    monkeypatch.setattr(job_module.preflight_module.resources, "memory_limit_bytes", lambda: 64 * resources.GIB)
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: 1)
+
+
+def test_preflight_resource_check_uses_the_requested_worker_count(job_env, monkeypatch):
+    _nine_cpu_allocation(monkeypatch)
+
+    _run(job_env, skip_preflight=False, workers=2)
+
+    check = json.loads((job_env.workdir / "preflight.json").read_text(encoding="utf-8"))["checks"][0]
+    assert check["ok"] is True
+    assert check["detail"].startswith("2 workers fit")
+
+
+def test_preflight_reports_the_cap_without_refusing_when_more_workers_are_requested(job_env, monkeypatch):
+    _nine_cpu_allocation(monkeypatch)
+
+    _run(job_env, skip_preflight=False, workers=8)
+
+    check = json.loads((job_env.workdir / "preflight.json").read_text(encoding="utf-8"))["checks"][0]
+    assert check["ok"] is True
+    assert "8 workers were requested" in check["detail"] and "running 2" in check["detail"]
+
+
+def test_run_job_passes_its_workers_to_preflight(job_env, monkeypatch):
+    seen = []
+
+    def spy(job, workdir, workers=None):
+        seen.append(workers)
+        return {"ok": False, "checks": [{"name": "gpu", "ok": False, "detail": "stop here"}]}
+
+    monkeypatch.setattr(job_module.preflight_module, "run_preflight", spy)
+
+    _run(job_env, skip_preflight=False, workers=3)
+
+    assert seen == [3]
+
+
+def _failing_validations(env):
+    def fail(count):
+        raise RuntimeError("the fake backend gave no analysis")
+
+    env.popper.on_validate = staticmethod(fail)
+
+
+def test_backlog_is_enqueued_before_the_final_flush(job_env, monkeypatch):
+    order = []
+    _fake_store(monkeypatch, order)
+
+    assert _run(job_env) == 0
+
+    final = len(order) - 1 - order[::-1].index("backlog")
+    assert order.count("backlog") == 2
+    assert order.index("enqueue:archives") < final < order.index(f"flush:{job_module.FINAL_FLUSH_S}")
+
+
+def test_interrupt_flush_budget_fits_the_grace_window():
+    assert job_module.INTERRUPT_FLUSH_S == 10
+
+
+def test_failed_preflight_writes_the_failed_marker(job_env, monkeypatch):
+    def failing(job, workdir, workers=None):
+        return {"ok": False, "checks": [{"name": "gpu", "ok": False, "detail": "no NVIDIA GPU is visible"}]}
+
+    monkeypatch.setattr(job_module.preflight_module, "run_preflight", failing)
+
+    assert _run(job_env, skip_preflight=False) == 1
+
+    assert (job_env.workdir / job_module.FAILED_MARKER).read_text(encoding="utf-8").strip()
+
+
+def test_resource_refusal_writes_the_failed_marker_and_runs_nothing(job_env, monkeypatch, capsys):
+    refusal = resources.WorkerPlan(8, 1, 0, 2, 8 * resources.GIB, True, "too small for 8 workers")
+    monkeypatch.setattr(job_module, "plan_workers", lambda requested: refusal)
+
+    assert _run(job_env, workers=8) == 1
+
+    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
+    assert "too small for 8 workers" in capsys.readouterr().out
+    assert job_env.popper.validations == []
+
+
+def test_prefetch_failure_writes_the_failed_marker(job_env, monkeypatch):
+    monkeypatch.setattr(job_module.preflight_module, "prefetch_model", lambda job, say=print: "no network")
+
+    assert _run(job_env) == 1
+
+    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
+
+
+def test_interrupted_preflight_writes_no_failed_marker(job_env, monkeypatch):
+    interrupted = lambda job, workdir, workers=None: signal.raise_signal(signal.SIGTERM)  # noqa: E731
+    monkeypatch.setattr(job_module.preflight_module, "run_preflight", interrupted)
+
+    assert _run(job_env, skip_preflight=False) == 128 + signal.SIGTERM
+
+    assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
+
+
+def test_submission_without_new_completed_runs_writes_the_failed_marker_and_progress_removes_it(job_env):
+    _failing_validations(job_env)
+
+    assert _run(job_env) == 0
+    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
+    assert not (job_env.workdir / job_module.DONE_MARKER).exists()
+
+    job_env.popper.on_validate = None
+    assert _run(job_env) == 0
+    assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
+    assert (job_env.workdir / job_module.DONE_MARKER).is_file()
+
+
+def test_partial_progress_removes_a_stale_failed_marker(job_env):
+    job_env.workdir.mkdir(parents=True)
+    (job_env.workdir / job_module.FAILED_MARKER).write_text("old", encoding="utf-8")
+    _sigterm_at(job_env, 3)
+
+    assert _run(job_env) == 128 + signal.SIGTERM
+
+    assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
+
+
+def test_a_run_with_no_recorded_runs_writes_the_failed_marker(job_env, monkeypatch):
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: 1)
+
+    assert _run(job_env) == 1
+
+    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
+
+
+def test_archives_are_written_under_a_temporary_name_and_renamed(job_env, monkeypatch):
+    seen = []
+    original = job_module.os.replace
+
+    def spy(source, target):
+        seen.append((Path(source), Path(target)))
+        original(source, target)
+
+    monkeypatch.setattr(job_module.os, "replace", spy)
+
+    assert _run(job_env) == 0
+
+    archives = [(source, target) for source, target in seen if target.name.startswith("popper_results_")]
+    assert len(archives) == 1
+    source, target = archives[0]
+    assert source != target and source.parent == target.parent and target.is_file() and not source.exists()
+    assert not [path for path in job_env.workdir.iterdir() if path.name.endswith(".tmp")]
+
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: 1)
+    seen.clear()
+    other = job_env.workdir.parent / "work2"
+
+    assert job_module.run_job(job_env.job_dir, other, skip_preflight=True, workers=1) == 1
+
+    diagnostics = [(source, target) for source, target in seen if target.name.startswith("popper_diagnostics_")]
+    assert len(diagnostics) == 1 and diagnostics[0][0] != diagnostics[0][1] and diagnostics[0][1].is_file()
+
+
+def _worker_logs(workdir):
+    parts = workdir / "bundle" / "parts"
+    parts.mkdir(parents=True)
+    (parts / "bad.log").write_bytes(b"A" * 50_000 + b"bad-tail")
+    (parts / "ok.log").write_bytes(b"fine")
+    (parts / "ok.tar.gz").write_bytes(b"x")
+
+
+def test_failed_worker_log_tails_are_packed_in_the_results_archive(job_env):
+    _worker_logs(job_env.workdir)
+
+    assert _run(job_env) == 0
+
+    archive = _latest_archive(job_env.workdir)
+    tail = _read_bytes(archive, "logs/workers/bad.log")
+    assert len(tail) == job_module.WORKER_LOG_TAIL_BYTES == 20 * 1024 and tail.endswith(b"bad-tail")
+    with tarfile.open(archive) as tar:
+        assert not [name for name in tar.getnames() if name.endswith("logs/workers/ok.log")]
+
+
+def test_failed_worker_log_tails_are_packed_in_the_diagnostics_archive(job_env, monkeypatch):
+    _worker_logs(job_env.workdir)
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: 1)
+
+    assert _run(job_env) == 1
+
+    diagnostics = sorted(job_env.workdir.glob("popper_diagnostics_*.tar.gz"))[-1]
+    assert _read_bytes(diagnostics, "logs/workers/bad.log").endswith(b"bad-tail")
+
+
+def test_examples_limit_for_tests_defaults_to_none_and_reaches_the_experiment(job_env, monkeypatch):
+    seen = []
+    original = job_module.run_experiment_job
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *a, **kw: seen.append(kw) or original(*a, **kw))
+
+    assert _run(job_env, per_task=1) == 0
+    assert seen[-1]["test_examples_limit"] is None
+    other = job_env.workdir.parent / "work2"
+    assert job_module.run_job(job_env.job_dir, other, skip_preflight=True, workers=1, test_examples_limit=1) == 0
+    assert seen[-1]["test_examples_limit"] == 1

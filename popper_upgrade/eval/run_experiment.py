@@ -104,7 +104,7 @@ def apply_overrides(spec, tasks=None, replicates=None):
     return replace(spec, **changes) if changes else spec
 
 
-def _part_examples(part, source, data_dir, per_task, tasks, sampled):
+def _part_examples(part, source, data_dir, per_task, tasks, sampled, test_examples_limit):
     if part["kind"] == "discoverybench":
         path = Path(data_dir) / part["path"]
         return discoverybench_examples(str(path), set(tasks), per_task, part.get("sample") if sampled else None)
@@ -119,7 +119,7 @@ def _part_examples(part, source, data_dir, per_task, tasks, sampled):
     examples = []
     task = part.get("task", "gender_bias")
     if task in tasks:
-        examples += gender_examples(sets[name], data_dir, permutable, task, domain)
+        examples += gender_examples(sets[name], data_dir, permutable, task, domain)[:test_examples_limit]
     train_task = part.get("train_task")
     if train_task and train_task in tasks:
         train = [{"id": None, "text": text} for text in part.get("train_hypotheses", [])]
@@ -127,11 +127,11 @@ def _part_examples(part, source, data_dir, per_task, tasks, sampled):
     return examples
 
 
-def build_examples(spec, source, data_dir, per_task=None, tasks=None, sampled=True):
+def build_examples(spec, source, data_dir, per_task=None, tasks=None, sampled=True, test_examples_limit=None):
     tasks = spec.test_tasks if tasks is None else tasks
     examples = []
     for part in source_parts(spec.source):
-        built = _part_examples(part, source, data_dir, per_task, tasks, sampled)
+        built = _part_examples(part, source, data_dir, per_task, tasks, sampled, test_examples_limit)
         counts = part.get("replicates")
         if counts:
             for example in built:
@@ -206,38 +206,52 @@ def _learn_phase(spec, learning, model_row, examples, popper_kwargs, environment
     return learn_id
 
 
+def _run_one(run, spec, source, sink, agents, counter, context, resolver):
+    flags = flags_for_arm(run.arm)
+    if flags not in agents:
+        agents[flags] = build_agents(run.popper_kwargs, flags[0], flags[1], False)
+    curator, reviewer, extractor = agents[flags]
+    arm_source = source_for_arm(run.arm, source, spec.permutation_seeds[run.replicate], run.popper_kwargs["domain"])
+    return RunSession(
+        run,
+        arm_source,
+        sink,
+        curator,
+        reviewer,
+        extractor,
+        context["trajectory_dir"],
+        prompt_version_resolver=resolver,
+        usage=counter,
+    ).run()
+
+
 def _evaluate_phase(
-    spec, source, sink, model_row, examples, popper_kwargs, environment, experiment_id, counter, context
+    spec, source, sink, model_row, examples, popper_kwargs, environment, experiment_id, counter, context, parallel=None
 ):
     done = sink.completed_runs(experiment_id)
     resolver, _ = session_wiring(source)
     runs = expand(spec, model_row, examples, popper_kwargs, environment, experiment_id, source.snapshot_id)
-    agents = {}
     stop_requested = context["stop_requested"]
+    budget = context["budget"]
+    if parallel is not None:
+        pending = [key for key in map(run_identity, runs) if key not in done]
+        parallel(
+            pending,
+            lambda key: budget is None or budget.may_start("evaluate", key[1]),
+            stop_requested,
+            context["alive"],
+        )
+        return
+    agents = {}
     for run in runs:
         if run_identity(run) in done:
             continue
         if stop_requested is not None and stop_requested():
             break
-        if context["budget"] is not None and not context["budget"].may_start("evaluate", run.arm):
+        if budget is not None and not budget.may_start("evaluate", run.arm):
             break
         _require_alive(context)
-        flags = flags_for_arm(run.arm)
-        if flags not in agents:
-            agents[flags] = build_agents(popper_kwargs, flags[0], flags[1], False)
-        curator, reviewer, extractor = agents[flags]
-        arm_source = source_for_arm(run.arm, source, spec.permutation_seeds[run.replicate], run.popper_kwargs["domain"])
-        RunSession(
-            run,
-            arm_source,
-            sink,
-            curator,
-            reviewer,
-            extractor,
-            context["trajectory_dir"],
-            prompt_version_resolver=resolver,
-            usage=counter,
-        ).run()
+        _run_one(run, spec, source, sink, agents, counter, context, resolver)
 
 
 def _use_library(library, source, learning):
@@ -246,6 +260,54 @@ def _use_library(library, source, learning):
     if not hasattr(library, "snapshot_id"):
         raise ValueError("a supplied library must be a frozen snapshot")
     return library, None
+
+
+def _plan(spec_path, model, source, environment, tasks, replicates, per_task, data_dir, test_examples_limit=None):
+    if not hasattr(source, "snapshot_id"):
+        raise ValueError("an experiment needs a frozen library snapshot")
+    spec = apply_overrides(load_spec(spec_path), tasks, replicates)
+    if model not in spec.models:
+        raise ValueError(f"model {model} is not part of {spec.name}")
+    check_prompt_versions(spec)
+    model_row = _model_entry(source, model)
+    check_environment(model_row, environment)
+    data_dir = data_dir or default_data_dir()
+    examples = build_examples(spec, source, data_dir, per_task, test_examples_limit=test_examples_limit)
+    if not examples:
+        raise ValueError(f"{spec.name} has no examples for the selected test tasks")
+    return spec, model_row, examples, data_dir
+
+
+def run_single(
+    spec_path,
+    model,
+    source,
+    sink,
+    environment,
+    run_key,
+    counter,
+    port,
+    replicates=None,
+    per_task=None,
+    data_dir=None,
+    trajectory_dir=None,
+    tasks=None,
+):
+    spec, model_row, examples, data_dir = _plan(
+        spec_path, model, source, environment, tasks, replicates, per_task, data_dir
+    )
+    check_snapshot_isolation(source, {example["hypothesis"] for example in examples})
+    experiment_id = experiment_id_for(spec, source.snapshot_id, per_task)
+    popper_kwargs = {**popper_kwargs_for(model_row, port), "plot_agent_architecture": False}
+    key = tuple(run_key)
+    runs = expand(spec, model_row, examples, popper_kwargs, environment, experiment_id, source.snapshot_id)
+    run = next((candidate for candidate in runs if run_identity(candidate) == key), None)
+    if run is None:
+        raise ValueError("run key not found")
+    resolver, _ = session_wiring(source)
+    context = {"trajectory_dir": trajectory_dir or default_trajectory_dir()}
+    _run_one(run, spec, source, sink, {}, counter, context, resolver)
+    return experiment_id
 
 
 def run_experiment(
@@ -265,19 +327,14 @@ def run_experiment(
     budget=None,
     library=None,
     log_dir=None,
+    parallel=None,
+    before_stop=None,
+    after_freeze=None,
+    test_examples_limit=None,
 ):
-    if not hasattr(source, "snapshot_id"):
-        raise ValueError("an experiment needs a frozen library snapshot")
-    spec = apply_overrides(load_spec(spec_path), tasks, replicates)
-    if model not in spec.models:
-        raise ValueError(f"model {model} is not part of {spec.name}")
-    check_prompt_versions(spec)
-    model_row = _model_entry(source, model)
-    check_environment(model_row, environment)
-    data_dir = data_dir or default_data_dir()
-    examples = build_examples(spec, source, data_dir, per_task)
-    if not examples:
-        raise ValueError(f"{spec.name} has no examples for the selected test tasks")
+    spec, model_row, examples, data_dir = _plan(
+        spec_path, model, source, environment, tasks, replicates, per_task, data_dir, test_examples_limit
+    )
     source, learning = _use_library(library, source, learning)
     check_snapshot_isolation(source, {example["hypothesis"] for example in examples})
     learn_examples = []
@@ -299,37 +356,57 @@ def run_experiment(
         _open_experiment(sink, spec, experiment_id, per_task, planned_runs=planned)
     trajectory_dir = trajectory_dir or default_trajectory_dir()
     with serving_for(model_row, log_dir) as counter:
-        if on_serving is not None:
-            on_serving(counter, model_row)
-        popper_kwargs = {**popper_kwargs_for(model_row, counter.port), "plot_agent_architecture": False}
-        context = {
-            "stop_requested": stop_requested,
-            "trajectory_dir": trajectory_dir,
-            "budget": budget,
-            "counter": counter,
-            "alive": _liveness(counter, model_row),
-            "started": 0,
-        }
-        if learn_examples:
-            learn_id = _learn_phase(
-                spec, learning, model_row, learn_examples, popper_kwargs, environment, base_id, per_task, counter,
-                context,
-            )
-            if (stop_requested is not None and stop_requested()) or (budget is not None and budget.exhausted):
-                return learn_id
-            source = learning.freeze(learn_id)
-            check_snapshot_isolation(source, {example["hypothesis"] for example in examples})
-            experiment_id = experiment_id_for(spec, source.snapshot_id, per_task)
-            extra = {
-                "phase": "evaluate",
-                "base_snapshot_id": base_id,
-                "learn_experiment_id": learn_id,
-                "planned_runs": planned,
+        failure = None
+        try:
+            if on_serving is not None:
+                on_serving(counter, model_row)
+            popper_kwargs = {**popper_kwargs_for(model_row, counter.port), "plot_agent_architecture": False}
+            context = {
+                "stop_requested": stop_requested,
+                "trajectory_dir": trajectory_dir,
+                "budget": budget,
+                "counter": counter,
+                "alive": _liveness(counter, model_row),
+                "started": 0,
             }
-            _open_experiment(sink, spec, experiment_id, per_task, **extra)
-        _evaluate_phase(
-            spec, source, sink, model_row, examples, popper_kwargs, environment, experiment_id, counter, context
-        )
+            if learn_examples:
+                learn_id = _learn_phase(
+                    spec, learning, model_row, learn_examples, popper_kwargs, environment, base_id, per_task, counter,
+                    context,
+                )
+                if (stop_requested is not None and stop_requested()) or (budget is not None and budget.exhausted):
+                    return learn_id
+                source = learning.freeze(learn_id)
+                check_snapshot_isolation(source, {example["hypothesis"] for example in examples})
+                experiment_id = experiment_id_for(spec, source.snapshot_id, per_task)
+                extra = {
+                    "phase": "evaluate",
+                    "base_snapshot_id": base_id,
+                    "learn_experiment_id": learn_id,
+                    "planned_runs": planned,
+                }
+                _open_experiment(sink, spec, experiment_id, per_task, **extra)
+                if after_freeze is not None:
+                    after_freeze()
+            _evaluate_phase(
+                spec,
+                source,
+                sink,
+                model_row,
+                examples,
+                popper_kwargs,
+                environment,
+                experiment_id,
+                counter,
+                context,
+                parallel,
+            )
+        except BaseException as error:
+            failure = error
+            raise
+        finally:
+            if before_stop is not None:
+                before_stop(failure)
     return experiment_id
 
 

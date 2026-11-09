@@ -95,6 +95,23 @@ def _serve_ollama(model):
         proxy.stop()
 
 
+def _proxy_options(model):
+    rewrite = request_rewriter(model)
+    return {} if rewrite is identity_request else {"rewrite_request": rewrite}
+
+
+@contextlib.contextmanager
+def attach_serving(model, upstream_port=None):
+    counter = UsageCounter()
+    proxy = UsageProxy(0, upstream_port or model["port"] + 1, counter, **_proxy_options(model))
+    proxy.start()
+    counter.port = proxy.port
+    try:
+        yield counter
+    finally:
+        proxy.stop()
+
+
 @contextlib.contextmanager
 def _serve_vllm(model, log_dir=None):
     counter = UsageCounter()
@@ -112,9 +129,7 @@ def _serve_vllm(model, log_dir=None):
         trimmer = LogTrimmer([Path(log_dir) / VLLM_LOG, Path(log_dir) / PROXY_LOG])
         counter.error_log = UpstreamErrors(Path(log_dir) / VLLM_LOG, trimmer)
     server = server_class(model["served_model_id"], model["port"] - 1, proxy_port=model["port"] + 1, **extra)
-    rewrite = request_rewriter(model)
-    proxy_options = {} if rewrite is identity_request else {"rewrite_request": rewrite}
-    usage_proxy = UsageProxy(model["port"], model["port"] + 1, counter, **proxy_options)
+    usage_proxy = UsageProxy(model["port"], model["port"] + 1, counter, **_proxy_options(model))
     with _proxy_log(log_dir), _trimming(trimmer):
         try:
             if not server.start():
