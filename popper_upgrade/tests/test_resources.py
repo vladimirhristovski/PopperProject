@@ -12,7 +12,7 @@ def test_cpus_read_v1_quota(tmp_path):
     (tmp_path / "cpu").mkdir()
     (tmp_path / "cpu" / "cpu.cfs_quota_us").write_text("400000\n")
     (tmp_path / "cpu" / "cpu.cfs_period_us").write_text("100000\n")
-    assert resources.effective_cpus(tmp_path, affinity=range(32)) == 4
+    assert resources.effective_cpus(tmp_path, affinity=range(32), proc=tmp_path / "noproc", environ={}) == 4
 
 
 def test_cpus_ignore_an_unlimited_v1_quota(tmp_path):
@@ -40,11 +40,12 @@ def test_memory_prefers_cgroup_then_meminfo(tmp_path):
 def test_memory_reads_v1_limit_and_ignores_its_unlimited_value(tmp_path):
     (tmp_path / "memory").mkdir()
     (tmp_path / "memory" / "memory.limit_in_bytes").write_text(str(4 * resources.GIB))
-    assert resources.memory_limit_bytes(tmp_path, tmp_path / "none") == 4 * resources.GIB
+    noproc = tmp_path / "noproc"
+    assert resources.memory_limit_bytes(tmp_path, tmp_path / "none", proc=noproc, environ={}) == 4 * resources.GIB
     (tmp_path / "memory" / "memory.limit_in_bytes").write_text("9223372036854771712\n")
     info = tmp_path / "meminfo"
     info.write_text("MemAvailable:   2097152 kB\n")
-    assert resources.memory_limit_bytes(tmp_path, info) == 2 * resources.GIB
+    assert resources.memory_limit_bytes(tmp_path, info, proc=noproc, environ={}) == 2 * resources.GIB
 
 
 def test_fit_formula():

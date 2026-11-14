@@ -23,7 +23,7 @@ concurrency:
 jobs:
   build:
     if: ${{ inputs.target != 'upgrade' && inputs.target != 'modern' && inputs.target != 'qwen' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -50,7 +50,7 @@ jobs:
           python3 -c "import os; from huggingface_hub import HfApi; token=os.environ['HF_TOKEN']; username=os.environ['HF_USERNAME']; repo_id=username+'/popper-llama-container'; api=HfApi(token=token); api.create_repo(repo_id=repo_id,repo_type='dataset',exist_ok=True,private=True); api.upload_file(path_or_fileobj='popper_llama.sif',path_in_repo='popper_llama.sif',repo_id=repo_id,repo_type='dataset'); print('Done!')"
   build-upgrade:
     if: ${{ inputs.target == 'upgrade' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -132,7 +132,7 @@ jobs:
           python3 -c "import os; from huggingface_hub import HfApi; token=os.environ['HF_TOKEN']; username=os.environ['HF_USERNAME']; repo_id=username+'/popper-llama-container'; api=HfApi(token=token); api.create_repo(repo_id=repo_id,repo_type='dataset',exist_ok=True,private=True); api.upload_file(path_or_fileobj='popper_upgrade.sif',path_in_repo='popper_upgrade.sif',repo_id=repo_id,repo_type='dataset'); print('Done!')"
   build-modern:
     if: ${{ inputs.target == 'modern' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -206,7 +206,7 @@ jobs:
           python3 -c "import os; from huggingface_hub import HfApi; token=os.environ['HF_TOKEN']; username=os.environ['HF_USERNAME']; repo_id=username+'/popper-llama-container'; api=HfApi(token=token); api.create_repo(repo_id=repo_id,repo_type='dataset',exist_ok=True,private=True); api.upload_file(path_or_fileobj='popper_modern.sif',path_in_repo='popper_modern.sif',repo_id=repo_id,repo_type='dataset'); print('Done!')"
   build-qwen:
     if: ${{ inputs.target == 'qwen' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - name: Checkout
