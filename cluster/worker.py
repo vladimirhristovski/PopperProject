@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -20,6 +21,9 @@ THREAD_ENV = {
     "TRANSFORMERS_OFFLINE": "1",
 }
 STRIPPED_ENV = ("HF_UPLOAD_TOKEN", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN")
+FAULT_ENV = "POPPER_FAULT"
+EXIT_FAULT = "worker_exit1"
+FAULT_MARKER = ".fault_fired"
 
 
 def worker_environment(base):
@@ -44,7 +48,23 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
+def injected_fault(args, environ=None):
+    environ = os.environ if environ is None else environ
+    if not environ.get("POPPER_FAKE_BACKEND") or environ.get(FAULT_ENV) != EXIT_FAULT:
+        return None
+    marker = Path(args.part_dir).parent / FAULT_MARKER
+    try:
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        return None
+    print(f"fault injected: {EXIT_FAULT}", file=sys.stderr)
+    return 1
+
+
 def _execute(args):
+    code = injected_fault(args)
+    if code is not None:
+        return code
     try:
         config = common._load_config()
         source = SnapshotSkillSource(args.library, Embedder())

@@ -17,6 +17,7 @@ from popper_upgrade.tests.fakes import (
     FakeEmbedder,
     FakePopper,
     patch_agent_classes,
+    preferred_ports,
     write_snapshot,
 )
 
@@ -95,6 +96,7 @@ def env(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(models_module, "VllmServer", server)
     monkeypatch.setattr(models_module, "UsageProxy", _FakeUsageProxy)
+    monkeypatch.setattr(models_module, "choose_ports", preferred_ports)
     monkeypatch.setattr(runner_module, "Popper", popper)
     patch_agent_classes(monkeypatch, run_module)
     snapshot = write_snapshot(

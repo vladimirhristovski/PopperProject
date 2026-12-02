@@ -182,3 +182,17 @@ def test_worker_main_exits_1_for_an_unknown_key(tmp_path, worker_setup, sessions
     assert worker.main(_argv(tmp_path, **{"--run-key": bad})) == 1
     assert "run key not found" in (tmp_path / "logs" / "worker.log").read_text(encoding="utf-8")
     assert sessions == []
+
+
+def test_exit1_fault_fires_once_and_only_with_the_fake_backend(tmp_path, capsys):
+    parts = tmp_path / "parts"
+    parts.mkdir()
+    args = SimpleNamespace(part_dir=str(parts / "a"))
+    armed = {"POPPER_FAKE_BACKEND": "1", "POPPER_FAULT": "worker_exit1"}
+
+    assert worker.injected_fault(args, {"POPPER_FAULT": "worker_exit1"}) is None
+    assert worker.injected_fault(args, {"POPPER_FAKE_BACKEND": "1"}) is None
+    assert worker.injected_fault(args, {**armed, "POPPER_FAULT": "other"}) is None
+    assert worker.injected_fault(args, armed) == 1
+    assert "fault injected: worker_exit1" in capsys.readouterr().err
+    assert worker.injected_fault(SimpleNamespace(part_dir=str(parts / "b")), armed) is None

@@ -34,6 +34,7 @@ class UsageCounter:
         self._total_cost = 0.0
         self.pricing = pricing
         self.port = None
+        self.upstream_port = None
         self.error_log = None
         self.alive = None
         self._limit = None

@@ -23,30 +23,31 @@ def hf_home():
     return Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface")
 
 
-def _model_dir(model_id):
-    return hf_home() / "hub" / f"models--{model_id.replace('/', '--')}"
+def _model_dir(model_id, home=None):
+    root = Path(home) if home is not None else hf_home()
+    return root / "hub" / f"models--{model_id.replace('/', '--')}"
 
 
-def is_cached(model_id, revision=None):
+def is_cached(model_id, revision=None, home=None):
     if revision:
-        return (_model_dir(model_id) / "snapshots" / revision).is_dir()
-    return (_model_dir(model_id) / "refs" / "main").is_file()
+        return (_model_dir(model_id, home) / "snapshots" / revision).is_dir()
+    return (_model_dir(model_id, home) / "refs" / "main").is_file()
 
 
-def _snapshot_dir(model_id, revision=None):
+def _snapshot_dir(model_id, revision=None, home=None):
     if revision:
-        return _model_dir(model_id) / "snapshots" / revision
+        return _model_dir(model_id, home) / "snapshots" / revision
     try:
-        sha = (_model_dir(model_id) / "refs" / "main").read_text(encoding="utf-8").strip()
+        sha = (_model_dir(model_id, home) / "refs" / "main").read_text(encoding="utf-8").strip()
     except OSError:
         return None
-    return _model_dir(model_id) / "snapshots" / sha if sha else None
+    return _model_dir(model_id, home) / "snapshots" / sha if sha else None
 
 
-def weights_cached(model_id, revision=None):
-    if not is_cached(model_id, revision):
+def weights_cached(model_id, revision=None, home=None):
+    if not is_cached(model_id, revision, home):
         return False
-    snapshot = _snapshot_dir(model_id, revision)
+    snapshot = _snapshot_dir(model_id, revision, home)
     if snapshot is None or not (snapshot / CONFIG).exists():
         return False
     index = snapshot / WEIGHT_INDEX

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from cluster import store
 from cluster.dispatch import Dispatcher, part_id
+from cluster.memgate import MemoryGate
 from popper_upgrade.db import bundle as bundle_module
 from popper_upgrade.eval import learning as learning_module
 from popper_upgrade.serving import logs
@@ -54,13 +55,38 @@ def _deferred_signals():
         mask(signal.SIG_SETMASK, previous)
 
 
+class ArchiveError(OSError):
+    def __init__(self, path, reason, free_gib):
+        self.path = Path(path)
+        self.reason = reason
+        self.free_gib = free_gib
+        super().__init__(f"could not write the archive ({self.path}): {reason}; {free_gib:.1f} GiB free")
+
+
+def _free_gib(directory):
+    directory = Path(directory)
+    while not directory.exists() and directory != directory.parent:
+        directory = directory.parent
+    try:
+        return shutil.disk_usage(directory).free / 1024**3
+    except OSError:
+        return 0.0
+
+
 def write_archive(out_path, fill):
     out_path = Path(out_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     temp = out_path.with_name(out_path.name + ".tmp")
-    with tarfile.open(temp, "w:gz") as tar:
-        fill(tar)
-    os.replace(temp, out_path)
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(temp, "w:gz") as tar:
+            fill(tar)
+        os.replace(temp, out_path)
+    except BaseException as error:
+        temp.unlink(missing_ok=True)
+        if not isinstance(error, Exception):
+            raise
+        reason = error.strerror or str(error) if isinstance(error, OSError) else str(error)
+        raise ArchiveError(out_path, reason or type(error).__name__, _free_gib(out_path.parent)) from error
     return out_path
 
 
@@ -280,7 +306,7 @@ def build_parallel(
             "--run-key",
             json.dumps(list(key)),
             "--upstream-port",
-            str(upstream_port),
+            str(upstream_port() if callable(upstream_port) else upstream_port),
             "--environment",
             "cluster",
             "--log",
@@ -305,7 +331,11 @@ def build_parallel(
         for key in keys:
             _recover(bundle, hf, root, key)
         dispatcher = Dispatcher(
-            workers, command_for, on_finished, root=root, **{"run_timeout_s": timeout_s, **(dispatcher_options or {})}
+            workers,
+            command_for,
+            on_finished,
+            root=root,
+            **{"run_timeout_s": timeout_s, "gate": MemoryGate(), **(dispatcher_options or {})},
         )
         try:
             return dispatcher.run(keys, may_start, stop_requested, alive)

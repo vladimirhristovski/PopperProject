@@ -5,6 +5,25 @@ from popper_upgrade.runner import PopperRunner
 from popper_upgrade.skills.schema import Skill
 
 
+def pytest_configure(config):
+    config.addinivalue_line("markers", "real_probes: keep the real GPU and memory probes instead of the hermetic stubs")
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_probes(request, monkeypatch):
+    if request.node.get_closest_marker("real_probes"):
+        return
+    import cluster.preflight as preflight_module
+    import popper_upgrade.serving.gpu as gpu_module
+    import popper_upgrade.serving.vllm as vllm_module
+    from cluster import resources
+
+    for module in (gpu_module, vllm_module, preflight_module):
+        monkeypatch.setattr(module, "query_gpu_memory", lambda *args, **kwargs: None)
+    monkeypatch.setattr(resources, "memory_state", lambda *args, **kwargs: None)
+    monkeypatch.setattr(resources, "memory_pressure_avg10", lambda *args, **kwargs: None)
+
+
 class _ApproveAllReviewer:
     def __init__(self):
         self.calls = []
@@ -171,6 +190,10 @@ def job_env(monkeypatch, tmp_path):
     monkeypatch.delenv("POPPER_GIT_SHA")
     for name in ("APPTAINER_CONTAINER", "SINGULARITY_CONTAINER", "HF_TOKEN", "HF_UPLOAD_TOKEN"):
         monkeypatch.delenv(name, raising=False)
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path / "home"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_home"))
+    monkeypatch.delenv("SLURM_SUBMIT_DIR", raising=False)
     job = write_job(tmp_path / "jobs" / "demo")
     return SimpleNamespace(
         job=job, job_dir=job["dir"], workdir=tmp_path / "work", popper=Popper, tmp_path=tmp_path, server=Server

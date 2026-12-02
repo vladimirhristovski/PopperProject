@@ -18,15 +18,18 @@ from cluster import preflight as preflight_module
 from cluster import store
 from cluster.budget import Budget, resolve_max_hours
 from cluster.common import Interrupted, _signals, run_experiment_job
-from cluster.hfstore import LEDGER, HfStore, resolve_token
-from cluster.parallel import PARTS_DIR, build_parallel, learn_archive, restore, write_archive
+from cluster.discover import apply_hf_home, find_token
+from cluster.hfstore import AUTH, LEDGER, REQUIRE_HF_ENV, HfStore
+from cluster.parallel import PARTS_DIR, ArchiveError, build_parallel, learn_archive, restore, write_archive
 from cluster.resourcelog import RESOURCE_LOG, ResourceLog
-from cluster.resources import DEFAULT_WORKERS, plan_workers
+from cluster.resources import DEFAULT_WORKERS, plan_workers, render_sbatch
+from cluster.selftest import SelfTestFailed, parallel_probe
 from popper_upgrade.eval.report import report_from_bundle, write_report
 from popper_upgrade.serving import logs
 
 JOBS_DIR = Path(os.environ.get("POPPER_JOBS_DIR", Path(__file__).resolve().parent / "jobs"))
 GIT_SHA_FILE = Path(__file__).resolve().parent / "GIT_SHA"
+SBATCH_TEMPLATE = Path(__file__).resolve().parent / "sbatch_template.sh"
 OPERATOR = "Vladimir"
 MAX_LISTED_JOBS = 6
 INTERRUPT_FLUSH_S = 10
@@ -50,6 +53,7 @@ NO_TOKEN_SMOKE_NOTE = (
     "directory); the restore step was not tested."
 )
 ARCHIVE_SUFFIX = ".tar.gz"
+RETRY_LINE = "The GPU has too little free memory right now; the next submission will retry."
 NO_TOKEN_WARNING = (
     "WARNING: no Hugging Face upload token was found (set HF_UPLOAD_TOKEN or put hf_upload_token.txt in the work "
     "directory), so results are NOT backed up online and stay on this machine only."
@@ -58,6 +62,10 @@ NO_TOKEN_WARNING = (
 
 class JobError(Exception):
     pass
+
+
+def _log(line):
+    print(line, file=sys.stderr, flush=True)
 
 
 def list_jobs():
@@ -292,8 +300,17 @@ def diagnostics_message(archive, workdir):
     return lines
 
 
+def _failed_checks(result):
+    return [check for check in result["checks"] if not check["ok"] and not check["detail"].startswith("not tried")]
+
+
+def _retryable_refusal(result):
+    failed = _failed_checks(result)
+    return bool(failed) and all(check.get("retryable") for check in failed)
+
+
 def preflight_message(result, workdir):
-    failed = [check for check in result["checks"] if not check["ok"] and not check["detail"].startswith("not tried")]
+    failed = _failed_checks(result)
     lines = ["The machine check failed, so nothing was run."]
     lines += [f"- {check['name']}: {check['detail']}" for check in failed[:5]]
     lines.append(f"Please send this file to {OPERATOR}: {Path(workdir).resolve() / 'preflight.json'}")
@@ -382,7 +399,11 @@ def _gate(job, workdir, skip_preflight, workers):
         print("Stopped while checking the machine; nothing was run.")
         return interrupted
     if not result["ok"]:
-        print("\n".join(preflight_message(result, workdir)))
+        lines = preflight_message(result, workdir)
+        if _retryable_refusal(result):
+            print("\n".join([*lines, RETRY_LINE]))
+            return 1
+        print("\n".join(lines))
         _mark_failed(workdir, "the machine check failed")
         return 1
     return None
@@ -396,10 +417,35 @@ def _apply_git_sha(job):
 
 def _hf_store(job, workdir):
     namespace = job.get("hf_namespace") or preflight_module.read_snapshot(job)["snapshot_id"]
-    hf = HfStore(workdir, namespace, token=resolve_token(workdir))
+    token, _ = find_token(workdir, log=_log)
+    hf = HfStore(workdir, namespace, token=token)
     if not hf.enabled:
         print(NO_TOKEN_WARNING)
     return hf
+
+
+def _hf_probe(hf, workdir):
+    ok, detail, kind = hf.probe_write()
+    _log(f"HF write probe: {detail}" if ok else f"HF write probe failed: {detail}")
+    if ok or (kind != AUTH and os.environ.get(REQUIRE_HF_ENV) != "1"):
+        return True
+    print(f"The Hugging Face write check failed, so nothing was run: {detail}")
+    _mark_failed(workdir, "the Hugging Face write check failed")
+    return False
+
+
+def _serving_hook(workdir, plan, upstream):
+    def hook(counter, model):
+        upstream.update(port=counter.upstream_port)
+        if plan.workers <= 1:
+            return
+        try:
+            parallel_probe(counter.upstream_port, model["served_model_id"])
+        except SelfTestFailed:
+            _mark_failed(workdir, "the parallel probe failed")
+            raise
+
+    return hook
 
 
 def _ship(hf, packed):
@@ -411,14 +457,24 @@ def _ship_learning(hf, bundle, workdir):
         hf.enqueue("learn", "learn", learn_archive(bundle, Path(workdir) / LEARN_ARCHIVE))
 
 
-def _parallel_for(job, bundle, workdir, plan, hf, replicates, per_task):
+def _parallel_for(job, bundle, workdir, plan, hf, replicates, per_task, upstream=None):
     if plan.workers <= 1:
         return None
     row = preflight_module.model_row(job)
+    upstream = {} if upstream is None else upstream
     frozen = bundle / parts_module.FROZEN_SNAPSHOT
     library = Path(job["dir"]) / job["library_from"] if job.get("library_from") else frozen
     return build_parallel(
-        job, bundle, workdir, plan.workers, hf, library, row, row["port"] + 1, replicates=replicates, per_task=per_task
+        job,
+        bundle,
+        workdir,
+        plan.workers,
+        hf,
+        library,
+        row,
+        lambda: upstream.get("port") or row["port"] + 1,
+        replicates=replicates,
+        per_task=per_task,
     )
 
 
@@ -433,13 +489,45 @@ def _record_outcome(workdir, bundle, before, attempted):
         _mark_failed(workdir, "the submission completed no new run")
 
 
+def _archive_outcome(workdir, bundle, before, code):
+    _record_outcome(workdir, bundle, before, True)
+    return code if _completed(bundle) > before else code or 1
+
+
+def _archive_failed(error, bundle):
+    print(
+        f"could not write the archive ({error.path}): {error.reason}; {error.free_gib:.1f} GiB free; "
+        f"the bundle in {bundle} is intact and the next submission resumes from it"
+    )
+
+
+def _nothing_packed(job, workdir, bundle, budget, sif, code):
+    if budget.exhausted:
+        print(f"The {budget.max_hours:g}-hour limit is too short to start even one run, so nothing was run.")
+        return code or 1
+    try:
+        archive = pack_diagnostics(workdir, job, sif, code, budget)
+    except ArchiveError as error:
+        _archive_failed(error, bundle)
+        return code or 1
+    print("\n".join(diagnostics_message(archive, workdir)))
+    return code or 1
+
+
 def _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, test_examples_limit):
     job_dir = Path(job["dir"])
     shipped = {}
     before = _completed(bundle)
+    upstream = {}
 
     def before_stop(code):
-        packed = pack_archive(bundle, workdir, job, sif, code, budget) if bundle.exists() else None
+        try:
+            packed = pack_archive(bundle, workdir, job, sif, code, budget) if bundle.exists() else None
+        except ArchiveError as error:
+            _archive_failed(error, bundle)
+            shipped["failed"] = True
+            hf.flush(timeout=INTERRUPT_FLUSH_S)
+            return
         shipped["packed"] = packed
         if packed is not None:
             _ship(hf, packed)
@@ -455,25 +543,27 @@ def _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, 
         budget=budget,
         library_from=job_dir / job["library_from"] if job.get("library_from") else None,
         log_dir=workdir,
-        parallel=_parallel_for(job, bundle, workdir, plan, hf, replicates, per_task),
+        parallel=_parallel_for(job, bundle, workdir, plan, hf, replicates, per_task, upstream),
+        on_serving=_serving_hook(workdir, plan, upstream),
         before_stop=before_stop,
         after_freeze=lambda: _ship_learning(hf, bundle, workdir),
         test_examples_limit=test_examples_limit,
     )
+    if shipped.get("failed"):
+        return _archive_outcome(workdir, bundle, before, code)
     if "packed" in shipped:
         packed = shipped["packed"]
     else:
-        packed = pack_archive(bundle, workdir, job, sif, code, budget) if bundle.exists() else None
+        try:
+            packed = pack_archive(bundle, workdir, job, sif, code, budget) if bundle.exists() else None
+        except ArchiveError as error:
+            _archive_failed(error, bundle)
+            return _archive_outcome(workdir, bundle, before, code)
         if packed is not None:
             _ship(hf, packed)
     _record_outcome(workdir, bundle, before, not budget.exhausted if packed is None else bool(packed.runs))
     if packed is None:
-        if budget.exhausted:
-            print(f"The {budget.max_hours:g}-hour limit is too short to start even one run, so nothing was run.")
-            return code or 1
-        archive = pack_diagnostics(workdir, job, sif, code, budget)
-        print("\n".join(diagnostics_message(archive, workdir)))
-        return code or 1
+        return _nothing_packed(job, workdir, bundle, budget, sif, code)
     print("\n".join(finish_message(packed, code, budget, hf)))
     if code == 0:
         if packed.complete:
@@ -506,6 +596,7 @@ def run_job(
     workdir = Path(workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     bundle = workdir / BUNDLE_DIR
+    apply_hf_home(job, workdir, log=_log)
     blocked = _gate(job, workdir, skip_preflight, workers)
     if blocked is not None:
         return blocked
@@ -518,6 +609,9 @@ def run_job(
     if plan.workers < plan.requested:
         print(plan.message)
     hf = _hf_store(job, workdir)
+    if not _hf_probe(hf, workdir):
+        hf.close()
+        return 1
     monitor = ResourceLog(workdir)
     monitor.start()
     try:
@@ -643,7 +737,7 @@ def _smoke_steps(job, workdir, workers, skip_preflight):
     fake = _fake_backend()
     if not _smoke_runs_ok(bundle, ("completed", "error") if fake else ("completed",)):
         return "merge"
-    if fake or resolve_token(workdir) is None:
+    if fake or find_token(workdir, log=lambda line: None)[0] is None:
         print(FAKE_SMOKE_NOTE if fake else NO_TOKEN_SMOKE_NOTE)
         return None
     if not _smoke_pushed(workdir, namespace):
@@ -680,7 +774,12 @@ def main(argv=None):
     smoke.add_argument("--workdir", default="smoke")
     smoke.add_argument("--workers", type=int, default=SMOKE_WORKERS)
     smoke.add_argument("--skip-preflight", action="store_true")
+    template = commands.add_parser("sbatch-template")
+    template.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
     args = parser.parse_args(argv)
+    if args.command == "sbatch-template":
+        sys.stdout.write(render_sbatch(SBATCH_TEMPLATE.read_text(encoding="utf-8"), args.workers))
+        return 0
     if args.command == "canary":
         return canary_module.run_canary(args.workdir)
     if args.command == "smoke":

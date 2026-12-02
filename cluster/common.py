@@ -100,6 +100,17 @@ def _export_serving_environment(counter, model):
     os.environ["OPENAI_BASE_URL"] = f"http://{LOCAL_HOST}:{counter.port or model['port']}/v1"
 
 
+def _serving_hook(extra):
+    if extra is None:
+        return _export_serving_environment
+
+    def hook(counter, model):
+        _export_serving_environment(counter, model)
+        extra(counter, model)
+
+    return hook
+
+
 def _exit_code(guard):
     return 128 + guard.signum if guard.signum is not None else 0
 
@@ -170,6 +181,7 @@ def run_experiment_job(
     before_stop=None,
     after_freeze=None,
     test_examples_limit=None,
+    on_serving=None,
 ):
     try:
         config = _load_config()
@@ -208,7 +220,7 @@ def run_experiment_job(
                 data_dir=config.DATA_DIR,
                 trajectory_dir=bundle_dir / "trajectories",
                 stop_requested=lambda: guard.signum is not None,
-                on_serving=_export_serving_environment,
+                on_serving=_serving_hook(on_serving),
                 learning=learning,
                 budget=budget,
                 library=frozen,

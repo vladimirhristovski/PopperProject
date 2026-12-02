@@ -8,6 +8,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from cluster import job as job_module
+from cluster import resources
 from popper_upgrade.tests.test_job_run import _run
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,16 +23,18 @@ def test_template_has_required_directives_and_resubmit_guard():
     text = TEMPLATE.read_text(encoding="utf-8")
     for line in (
         "#SBATCH --gres=gpu:1",
-        "#SBATCH --cpus-per-task=16",
-        "#SBATCH --mem=64G",
+        "#SBATCH --cpus-per-task=@CPUS@",
+        "#SBATCH --mem=@MEM@G",
         "#SBATCH --time=24:00:00",
         "#SBATCH --output=popper_%j.log",
+        "#SBATCH --signal=B:TERM@900",
+        "#SBATCH --open-mode=append",
     ):
         assert line in text
     assert "--max-hours 22" in text and "POPPER_AUTO_RESUBMIT" in text
     assert "--dependency=afterany:$SLURM_JOB_ID" in text
     assert "done.marker" in text
-    assert "singularity run --nv popper_qwen.sif --max-hours 22" in text
+    assert text.splitlines()[-1] == "exec singularity run --nv popper_qwen.sif --max-hours 22"
 
 
 def test_template_is_strict_bash_without_comments():
@@ -105,6 +109,38 @@ def test_template_exits_early_and_says_why_on_either_marker(template_run, marker
     assert done.returncode == 0
 
 
+def test_rendered_template_uses_derived_values_and_exec():
+    rendered = resources.render_sbatch(TEMPLATE.read_text(encoding="utf-8"), workers=3)
+    lines = rendered.splitlines()
+    assert f"#SBATCH --mem={resources.required_mem_gib(3)}G" in lines
+    assert f"#SBATCH --cpus-per-task={resources.required_cpus(3)}" in lines
+    assert "#SBATCH --signal=B:TERM@900" in lines and "#SBATCH --open-mode=append" in lines
+    assert "@MEM@" not in rendered and "@CPUS@" not in rendered
+    assert lines[-1] == "exec singularity run --nv popper_qwen.sif --max-hours 22"
+    assert re.search(r"^#SBATCH --mem=[0-9]+G$", rendered, re.MULTILINE)
+
+
+def test_sbatch_template_command_prints_the_rendered_template(capsys):
+    assert job_module.main(["sbatch-template", "--workers", "3"]) == 0
+    printed = capsys.readouterr().out
+    assert printed == resources.render_sbatch(TEMPLATE.read_text(encoding="utf-8"), workers=3)
+    assert job_module.main(["sbatch-template"]) == 0
+    default = capsys.readouterr().out
+    assert f"#SBATCH --mem={resources.required_mem_gib(resources.DEFAULT_WORKERS)}G" in default
+
+
+def test_no_hand_written_memory_literal():
+    sources = [*sorted((ROOT / "cluster").glob("*.py")), TEMPLATE, DEF]
+    pattern = re.compile(r"--mem=\d|\b\d+G\b")
+    offenders = [
+        f"{path.name}:{number}"
+        for path in sources
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if pattern.search(line)
+    ]
+    assert not offenders
+
+
 def test_done_marker_written_only_on_complete(job_env):
     marker = job_env.workdir / "done.marker"
     job_env.popper.on_validate = staticmethod(lambda n: signal.raise_signal(signal.SIGTERM) if n == 3 else None)
@@ -121,7 +157,8 @@ def test_def_runscript_has_sbatch_template_and_smoke_branches():
     text = DEF.read_text(encoding="utf-8")
     runscript = text.split("%runscript", 1)[1].split("%test", 1)[0]
     assert '[ "${1:-}" = "sbatch-template" ]' in runscript
-    assert "exec cat /opt/popper/cluster/sbatch_template.sh" in runscript
+    assert 'exec /opt/popper-env/bin/python -m cluster.job sbatch-template "$@"' in runscript
+    assert "cat /opt/popper/cluster/sbatch_template.sh" not in runscript
     assert '[ "${1:-}" = "smoke" ]' in runscript
     assert "-m cluster.job smoke" in runscript
     assert '[ "${1:-}" = "canary" ]' in runscript
@@ -164,5 +201,33 @@ def test_gate_ten_and_eleven_use_the_new_runscript_branches():
     steps = _steps()
     ten = next(run for name, run in steps.items() if name.startswith("Gate 10,"))
     eleven = next(run for name, run in steps.items() if name.startswith("Gate 11,"))
-    assert "sbatch-template" in ten and "#SBATCH --mem=64G" in ten
+    assert "sbatch-template" in ten and "^#SBATCH --mem=[0-9]+G$" in ten and "--signal=B:TERM@900" in ten
+    assert "64G" not in ten
     assert "POPPER_FAKE_BACKEND=1" in eleven and " smoke" in eleven and "SMOKE PASS" in eleven
+
+
+@needs_workflow
+def test_gates_twelve_to_fourteen_assert_the_specific_lines_after_gate_eleven():
+    steps = _steps()
+    names = list(steps)
+    for number in (12, 13, 14):
+        assert any(name.startswith(f"Gate {number},") for name in names), number
+    order = [next(i for i, name in enumerate(names) if name.startswith(f"Gate {n},")) for n in (11, 12, 13, 14)]
+    assert order == sorted(order)
+    assert order[-1] < names.index("Upload SIF to Hugging Face")
+    twelve, thirteen, fourteen = (
+        next(run for name, run in steps.items() if name.startswith(f"Gate {n},")) for n in (12, 13, 14)
+    )
+    for gate in (twelve, thirteen, fourteen):
+        assert "POPPER_FAKE_BACKEND=1" in gate and "apptainer run" in gate and "--skip-preflight" in gate
+        assert "Traceback" in gate and "|| RC=$?" in gate and 'test "${RC}" -eq 0' in gate
+    assert "8000" in twelve and "8002" in twelve and "Serving ports:" in twelve
+    assert "until grep -q holding holder.txt" not in twelve
+    assert "seq 1 60" in twelve and "grep -q holding holder.txt && break" in twelve
+    assert twelve.index("seq 1 60") < twelve.rindex("grep -q holding holder.txt")
+    assert twelve.count("grep -q holding holder.txt") == 2
+    assert twelve.index("seq 1 60") < twelve.index("apptainer run")
+    assert "vLLM 8000, usage proxy 8001, stock proxy 8002" in twelve
+    assert "hf_upload_token.txt" in thirteen and "HF_ENDPOINT=http://127.0.0.1:1" in thirteen
+    assert "found hf_upload_token.txt" in thirteen and "no Hugging Face upload token" in thirteen
+    assert "POPPER_CGROUP_ROOT" in fourteen and "memory.max" in fourteen and "memory gate hold" in fourteen

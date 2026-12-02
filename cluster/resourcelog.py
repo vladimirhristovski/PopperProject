@@ -56,6 +56,15 @@ def _process(directory):
     return int(directory.name), group, command, rss, uid
 
 
+def process_table(proc="/proc", uid=None):
+    try:
+        entries = [entry for entry in Path(proc).iterdir() if entry.name.isdigit()]
+    except OSError:
+        return None
+    found = (process for process in map(_process, entries) if process is not None)
+    return [process for process in found if uid is None or process[4] == uid]
+
+
 def _group_rss(processes, leaders):
     return sum(rss for _, group, _, rss, _ in processes if group in leaders)
 
@@ -87,16 +96,8 @@ class ResourceLog:
         self._halt = threading.Event()
         self._thread = None
 
-    def _processes(self):
-        try:
-            entries = [entry for entry in self.proc.iterdir() if entry.name.isdigit()]
-        except OSError:
-            return None
-        found = (process for process in map(_process, entries) if process is not None)
-        return [process for process in found if self.uid is None or process[4] == self.uid]
-
     def sample(self):
-        processes = self._processes()
+        processes = process_table(self.proc, self.uid)
         vllm_rss = worker_rss = running = None
         if processes is not None:
             vllm = {self.vllm_pid} if self.vllm_pid else _leaders(processes, VLLM_MARK)

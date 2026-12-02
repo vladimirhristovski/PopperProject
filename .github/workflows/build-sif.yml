@@ -321,7 +321,8 @@ jobs:
       - name: Gate 10, sbatch template ships in the image
         run: |
           apptainer run popper_qwen.sif sbatch-template | tee sbatch_template.txt
-          grep -F '#SBATCH --mem=64G' sbatch_template.txt
+          grep -E '^#SBATCH --mem=[0-9]+G$' sbatch_template.txt
+          grep -F -- '--signal=B:TERM@900' sbatch_template.txt
       - name: Gate 11, smoke run in fake mode
         run: |
           mkdir -p "${RUNNER_TEMP}/smoke"
@@ -330,6 +331,49 @@ jobs:
           grep -x 'SMOKE PASS' output.txt
           if grep -F Traceback output.txt; then exit 1; fi
           ls -la
+      - name: Gate 12, default ports occupied
+        run: |
+          mkdir -p "${RUNNER_TEMP}/ports"
+          cd "${RUNNER_TEMP}/ports"
+          python3 -c "import socket, time; held = [socket.socket() for _ in range(3)]; [s.bind(('0.0.0.0', p)) for s, p in zip(held, (8000, 8001, 8002))]; [s.listen() for s in held]; print('holding', flush=True); time.sleep(3600)" > holder.txt &
+          HOLDER=$!
+          for _ in $(seq 1 60); do grep -q holding holder.txt && break; sleep 1; done
+          grep -q holding holder.txt
+          RC=0
+          POPPER_FAKE_BACKEND=1 apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" --skip-preflight --replicates 1 --examples-per-task 1 --workers 2 > output.txt 2>&1 || RC=$?
+          kill "${HOLDER}"
+          cat output.txt
+          test "${RC}" -eq 0
+          grep -E 'Serving ports: vLLM [0-9]+, usage proxy [0-9]+, stock proxy [0-9]+' output.txt
+          if grep -F 'Serving ports: vLLM 8000, usage proxy 8001, stock proxy 8002' output.txt; then exit 1; fi
+          if grep -F Traceback output.txt; then exit 1; fi
+      - name: Gate 13, token in the parent directory is found
+        run: |
+          mkdir -p "${RUNNER_TEMP}/tokenparent/work"
+          cd "${RUNNER_TEMP}/tokenparent/work"
+          FAKE_TOKEN=hf_FAKE0123456789abcdefghijklmnopqrstu
+          echo "${FAKE_TOKEN}" > ../hf_upload_token.txt
+          RC=0
+          POPPER_FAKE_BACKEND=1 HF_ENDPOINT=http://127.0.0.1:1 apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" --skip-preflight --replicates 1 --examples-per-task 1 --workers 2 > output.txt 2>&1 || RC=$?
+          cat output.txt
+          test "${RC}" -eq 0
+          grep -F 'found hf_upload_token.txt' output.txt
+          if grep -F 'no Hugging Face upload token was found' output.txt; then exit 1; fi
+          if grep -rF "${FAKE_TOKEN}" output.txt bundle/parts/*.log; then exit 1; fi
+          if grep -F Traceback output.txt; then exit 1; fi
+      - name: Gate 14, memory throttle on a small cgroup limit
+        run: |
+          mkdir -p "${RUNNER_TEMP}/throttle/cgroup"
+          cd "${RUNNER_TEMP}/throttle"
+          echo 1073741824 > cgroup/memory.max
+          echo 966367641 > cgroup/memory.current
+          RC=0
+          POPPER_FAKE_BACKEND=1 POPPER_CGROUP_ROOT="${PWD}/cgroup" apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" --skip-preflight --replicates 1 --examples-per-task 1 --workers 2 > output.txt 2>&1 || RC=$?
+          cat output.txt
+          test "${RC}" -eq 0
+          grep -F 'memory gate hold' output.txt
+          if grep -F 'memory gate inactive' output.txt; then exit 1; fi
+          if grep -F Traceback output.txt; then exit 1; fi
       - name: Upload SIF to Hugging Face
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}

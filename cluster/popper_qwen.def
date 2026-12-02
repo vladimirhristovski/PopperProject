@@ -51,7 +51,8 @@ From: nvidia/cuda:12.8.1-runtime-ubuntu22.04
         exec /opt/popper-env/bin/python -m cluster.job canary "$@"
     fi
     if [ "${1:-}" = "sbatch-template" ]; then
-        exec cat /opt/popper/cluster/sbatch_template.sh
+        shift
+        exec /opt/popper-env/bin/python -m cluster.job sbatch-template "$@"
     fi
     if [ "${1:-}" = "smoke" ]; then
         shift

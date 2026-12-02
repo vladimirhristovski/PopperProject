@@ -557,7 +557,7 @@ def test_resource_check_refuses_a_small_allocation_and_names_the_sbatch_lines(
     result = preflight.run_preflight(healthy, tmp_path / "work", workers=8)
 
     assert check["ok"] is False
-    assert all(line in check["detail"] for line in preflight.resources.REFUSAL_LINES)
+    assert all(line in check["detail"] for line in preflight.resources.refusal_lines(8))
     assert result["ok"] is False
     assert _check(result, "resources")["ok"] is False
     stored = json.loads((tmp_path / "work" / "preflight.json").read_text(encoding="utf-8"))
@@ -582,3 +582,25 @@ def test_resource_check_reports_the_capped_worker_count(healthy, monkeypatch):
 
     assert check["ok"] is True
     assert "5" in check["detail"]
+
+
+def test_gpu_and_memory_probes_are_stubbed_by_default():
+    import popper_upgrade.serving.gpu as gpu_module
+    import popper_upgrade.serving.vllm as vllm_module
+    from cluster import resources
+
+    assert gpu_module.query_gpu_memory() is None
+    assert vllm_module.query_gpu_memory() is None
+    assert preflight.query_gpu_memory() is None
+    assert resources.memory_state() is None
+    assert resources.memory_pressure_avg10() is None
+
+
+@pytest.mark.real_probes
+def test_marked_tests_keep_the_real_probes():
+    import popper_upgrade.serving.gpu as gpu_module
+    from cluster import resources
+
+    assert gpu_module.query_gpu_memory.__name__ == "query_gpu_memory"
+    assert resources.memory_state.__name__ == "memory_state"
+    assert resources.memory_pressure_avg10.__name__ == "memory_pressure_avg10"

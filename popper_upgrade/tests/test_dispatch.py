@@ -300,3 +300,65 @@ def test_exception_in_on_finished_terminates_children(tmp_path):
 def test_part_id_is_stable_and_distinct():
     assert dispatch.part_id(KEYS[0]) == dispatch.part_id(list(KEYS[0])) != dispatch.part_id(KEYS[1])
     assert len(dispatch.part_id(KEYS[0])) == 16
+
+
+class FakeGate:
+    def __init__(self, rig, verdict):
+        self.rig = rig
+        self.verdict = verdict
+        self.calls = []
+
+    def admit(self, pids):
+        self.calls.append((self.rig.clock(), list(pids)))
+        return self.verdict(self.rig.clock())
+
+
+def test_gate_throttles_then_resumes_without_killing_or_clearing_the_queue(tmp_path):
+    rig = Rig(tmp_path, durations={i: 10 for i in range(5)}, workers=3)
+    gate = FakeGate(rig, lambda now: now >= 4)
+    rig.dispatcher.gate = gate
+    asked = []
+
+    def may_start(key):
+        asked.append(key)
+        return True
+
+    result = rig.run(KEYS[:5], may_start=may_start)
+
+    assert [rig.start_times[i] for i in range(3)] == [0.0, 4.0, 4.0]
+    assert rig.started == KEYS[:5] and result["finished"] == 5
+    assert rig.kills == [] and asked == KEYS[:5]
+    assert gate.calls[0] == (0.0, [1000]) and all(pids for _, pids in gate.calls)
+
+
+def test_gate_never_blocks_the_first_worker_after_every_worker_has_exited(tmp_path):
+    rig = Rig(tmp_path, durations={0: 3}, workers=2)
+    rig.dispatcher.gate = FakeGate(rig, lambda now: now >= 5)
+
+    result = rig.run(KEYS[:3])
+
+    assert rig.start_times[1] == 3.0 and rig.start_times[2] == 5.0
+    assert rig.started == KEYS[:3] and result["finished"] == 3 and rig.kills == []
+
+
+def test_dispatcher_without_a_gate_fills_every_slot_in_one_tick(tmp_path):
+    rig = Rig(tmp_path, workers=3)
+
+    rig.run(KEYS[:3])
+
+    assert rig.dispatcher.gate is None
+    assert [rig.start_times[i] for i in range(3)] == [0.0, 0.0, 0.0] and rig.max_live == 3
+
+
+def test_a_refused_budget_still_clears_the_queue_with_a_gate_present(tmp_path):
+    rig = Rig(tmp_path, workers=1)
+    rig.dispatcher.gate = FakeGate(rig, lambda now: True)
+    asked = []
+
+    def may_start(key):
+        asked.append(key)
+        return len(asked) <= 1
+
+    rig.run(KEYS[:4], may_start=may_start)
+
+    assert rig.started == KEYS[:1]

@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import urllib.request
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from cluster.fetch import hf_home
 from cluster.resources import DEFAULT_WORKERS
 from popper_upgrade.models import ServingError, check_environment, serving_for
 from popper_upgrade.serving import logs
+from popper_upgrade.serving.gpu import GpuBusy, gpu_processes, query_gpu_memory, wait_for_gpu
 from popper_upgrade.serving.vllm import DEFAULT_FALLBACK, LaunchError, plan_launch
 from popper_upgrade.skills.embedding import Embedder
 
@@ -91,7 +93,7 @@ def check_driver(job):
     return _result(DRIVER_CHECK, True, f"driver {version} (needs {minimum} or newer)")
 
 
-def check_gpu_memory(job):
+def check_gpu_memory(job, sleep=time.sleep, clock=time.monotonic):
     model = model_row(job)
     if model["backend"] != "vllm":
         return _result("memory", True, "no local GPU model in this job")
@@ -99,11 +101,24 @@ def check_gpu_memory(job):
         name, vram_gb = _gpu_query()
     except Exception:
         return _result("memory", True, "not checked: no GPU is visible")
+
+    def attempt(memory):
+        total = memory.total_gib if memory is not None else vram_gb
+        return plan_launch(model, total, memory.free_gib if memory is not None else None)
+
     try:
-        plan = plan_launch(model, vram_gb)
+        memory, plan = wait_for_gpu(attempt, query_gpu_memory, gpu_processes, sleep=sleep, clock=clock, say=print)
+    except GpuBusy as e:
+        result = _result("memory", False, str(e))
+        result["retryable"] = True
+        return result
     except LaunchError as e:
         return _result("memory", False, str(e))
+    if memory is not None:
+        vram_gb = memory.total_gib
     detail = f"{model['name']} fits {vram_gb:.0f} GB with a {plan['max_model_len']}-token context"
+    if memory is not None:
+        detail += f" ({memory.free_gib:.0f} GiB free)"
     return _result("memory", True, detail)
 
 

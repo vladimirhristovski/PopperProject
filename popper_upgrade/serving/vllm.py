@@ -1,4 +1,5 @@
 import json as _json
+import math
 import os
 import signal
 import socket
@@ -9,6 +10,14 @@ import time
 import urllib.request as _req
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from popper_upgrade.serving.gpu import (
+    HEADROOM_GIB,
+    GpuBusy,
+    LaunchError,
+    gpu_processes,
+    query_gpu_memory,
+    wait_for_gpu,
+)
 from popper_upgrade.serving.usage import PROXY_TIMEOUT_S
 
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
@@ -201,10 +210,6 @@ UPLOAD_TOKEN_ENV = "HF_UPLOAD_TOKEN"
 PROC_DIR = "/proc"
 
 
-class LaunchError(ValueError):
-    pass
-
-
 def revision_args(revision):
     return [item for flag in REVISION_FLAGS for item in (flag, revision)]
 
@@ -216,18 +221,40 @@ def has_launch_overrides(model):
     )
 
 
-def plan_launch(model, vram_gb):
+def _context_fit(vram_gb, gpu_util, weights, kv):
+    room = vram_gb * gpu_util - weights - OVERHEAD_GIB
+    return int(room * 1024 * 1024 // kv) // CONTEXT_STEP * CONTEXT_STEP
+
+
+def plan_launch(model, vram_gb, free_gib=None):
     large = vram_gb >= LARGE_GPU_GB
     serving = model.get("serving") or {}
-    gpu_util = serving.get("gpu_util") or (0.90 if large else 0.95)
+    planned = serving.get("gpu_util") or (0.90 if large else 0.95)
+    gpu_util = planned
     context = model.get("max_model_len") or (LARGE_CONTEXT if large else SMALL_CONTEXT)
     weights = serving.get("weights_gb")
     kv = serving.get("kv_kb_per_token")
-    if weights is not None and kv:
-        room = vram_gb * gpu_util - weights - OVERHEAD_GIB
-        fit = int(room * 1024 * 1024 // kv) // CONTEXT_STEP * CONTEXT_STEP
+    fallback = serving.get("fallback") or DEFAULT_FALLBACK
+    if free_gib is not None:
+        gpu_util = min(planned, math.floor(((free_gib - HEADROOM_GIB) / vram_gb) * 100) / 100)
+    adapted = gpu_util < planned
+    if adapted:
+        if gpu_util <= 0:
+            raise GpuBusy(
+                f"{model['name']} cannot start: only {free_gib:.1f} GiB of this GPU's {vram_gb:.0f} GB is free. "
+                f"Please free the GPU or {fallback}."
+            )
+        if weights is not None and kv:
+            fit = _context_fit(vram_gb, gpu_util, weights, kv)
+            if fit < context:
+                raise GpuBusy(
+                    f"{model['name']} needs a {context}-token context but only {free_gib:.1f} GiB of this GPU's "
+                    f"{vram_gb:.0f} GB is free, which fits {max(fit, 0)} tokens at --gpu-memory-utilization "
+                    f"{gpu_util:.2f}. Please free the GPU or {fallback}."
+                )
+    elif weights is not None and kv:
+        fit = _context_fit(vram_gb, gpu_util, weights, kv)
         if fit < MIN_CONTEXT:
-            fallback = serving.get("fallback") or DEFAULT_FALLBACK
             raise LaunchError(
                 f"{model['name']} needs about {weights + OVERHEAD_GIB:.0f} GB of GPU memory for its weights plus room "
                 f"for a {MIN_CONTEXT}-token context, but this GPU has {vram_gb:.0f} GB. Please {fallback}."
@@ -237,6 +264,8 @@ def plan_launch(model, vram_gb):
     return {
         "max_model_len": context,
         "gpu_util": gpu_util,
+        "gpu_util_planned": planned,
+        "gpu_util_adapted": adapted,
         "quantization": None if quantization == NO_FLAG else quantization,
         "dtype": model.get("dtype") or BASELINE_DTYPE,
         "args": [
@@ -262,6 +291,14 @@ class ModelVllmServer(VllmServer):
         super().__init__(model, port, host, proxy_port)
         self.launch = launch
         self.log_path = log_path
+        self.sleep = time.sleep
+        self.clock = time.monotonic
+
+    def _attempt(self, memory):
+        if memory is None or memory.free_gib is None:
+            print("GPU free memory unknown; using static utilisation")
+        vram_gb = memory.total_gib if memory is not None else detect_vram_gb()
+        return plan_launch(self.launch, vram_gb, memory.free_gib if memory is not None else None)
 
     def command(self, plan):
         python = os.environ.get("POPPER_VLLM_PYTHON") or sys.executable
@@ -293,10 +330,17 @@ class ModelVllmServer(VllmServer):
         env.pop("PYTHONPATH", None)
         env.pop(UPLOAD_TOKEN_ENV, None)
         try:
-            plan = plan_launch(self.launch, detect_vram_gb())
+            memory, plan = wait_for_gpu(
+                self._attempt, query_gpu_memory, gpu_processes, sleep=self.sleep, clock=self.clock
+            )
         except LaunchError as e:
             print(f"ERROR: {e}")
             return False
+        if plan["gpu_util_adapted"]:
+            print(
+                f"GPU has {memory.free_gib:.1f} GiB free of {memory.total_gib:.1f}; using --gpu-memory-utilization "
+                f"{plan['gpu_util']:.2f} (planned {plan['gpu_util_planned']:.2f})"
+            )
         cmd = self.command(plan)
         print(f"Starting vLLM: {' '.join(cmd)}")
         self.vllm_proc = self._spawn(cmd, env)

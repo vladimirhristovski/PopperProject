@@ -6,6 +6,7 @@ import sys
 import tarfile
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -491,14 +492,19 @@ def test_skipped_preflight_still_downloads_the_model_first(job_env, monkeypatch,
 
 
 class _Store:
-    def __init__(self, order, workdir, namespace, token=None, **kwargs):
+    def __init__(self, order, workdir, namespace, token=None, probe=(True, "ok", None), **kwargs):
         self.order = order
+        self.probe = probe
         self.namespace = namespace
         self.token = token
         self.enabled = True
 
     def reachable(self):
         return False
+
+    def probe_write(self, timeout=None):
+        self.order.append("probe")
+        return self.probe
 
     def enqueue(self, kind, name, path):
         self.order.append(f"enqueue:{kind}")
@@ -514,10 +520,12 @@ class _Store:
         pass
 
 
-def _fake_store(monkeypatch, order):
+def _fake_store(monkeypatch, order, probe=(True, "ok", None)):
     monkeypatch.setenv("HF_UPLOAD_TOKEN", "secret-token-value")
     monkeypatch.setattr(
-        job_module, "HfStore", lambda workdir, namespace, token=None, **kw: _Store(order, workdir, namespace, token)
+        job_module,
+        "HfStore",
+        lambda workdir, namespace, token=None, **kw: _Store(order, workdir, namespace, token, probe=probe),
     )
 
 
@@ -564,6 +572,8 @@ def test_more_workers_build_the_parallel_callable_from_the_plan(job_env, monkeyp
         job_module, "build_parallel", lambda *args, **kwargs: built.update(args=args, kwargs=kwargs) or marker
     )
     monkeypatch.setattr(job_module, "plan_workers", lambda requested: _plan(requested, 3))
+    probes = []
+    monkeypatch.setattr(job_module, "parallel_probe", lambda *args: probes.append(args))
 
     _run(job_env, workers=8, replicates=2, per_task=1)
 
@@ -574,7 +584,10 @@ def test_more_workers_build_the_parallel_callable_from_the_plan(job_env, monkeyp
     assert args[4].namespace == snapshot["snapshot_id"]
     assert Path(args[5]) == job_env.workdir.resolve() / "bundle" / "frozen_snapshot.json"
     assert args[6]["name"] == snapshot["models"][0]["name"]
-    assert args[7] == snapshot["models"][0]["port"] + 1
+    assert args[7]() == snapshot["models"][0]["port"] + 1
+    seen["on_serving"](SimpleNamespace(upstream_port=9123), args[6])
+    assert args[7]() == 9123
+    assert probes == [(9123, args[6]["served_model_id"])]
     assert (built["kwargs"]["replicates"], built["kwargs"]["per_task"]) == (2, 1)
     assert "capped to three" in capsys.readouterr().out
 
@@ -848,3 +861,285 @@ def test_examples_limit_for_tests_defaults_to_none_and_reaches_the_experiment(jo
     other = job_env.workdir.parent / "work2"
     assert job_module.run_job(job_env.job_dir, other, skip_preflight=True, workers=1, test_examples_limit=1) == 0
     assert seen[-1]["test_examples_limit"] == 1
+
+
+def _probe_env(monkeypatch, workers):
+    seen, probes = {}, []
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: seen.update(kwargs) or 1)
+    monkeypatch.setattr(job_module, "plan_workers", lambda requested: _plan(requested, workers))
+    monkeypatch.setattr(job_module, "parallel_probe", lambda *args: probes.append(args))
+    return seen, probes
+
+
+def test_workers_one_skips_the_parallel_probe(job_env, monkeypatch):
+    seen, probes = _probe_env(monkeypatch, 1)
+
+    _run(job_env, workers=1)
+    seen["on_serving"](SimpleNamespace(upstream_port=9123), {"served_model_id": "m"})
+
+    assert probes == []
+
+
+def test_failing_parallel_probe_aborts_before_learn(job_env, monkeypatch, capsys):
+    packed = []
+    original = job_module.pack_archive
+    monkeypatch.setattr(
+        job_module, "pack_archive", lambda *args, **kwargs: packed.append(args[4]) or original(*args, **kwargs)
+    )
+    monkeypatch.setattr(job_module, "plan_workers", lambda requested: _plan(requested, 2))
+
+    def failing(port, model_id):
+        raise job_module.SelfTestFailed(f"parallel probe failed on port {port}: request 1 timed out")
+
+    monkeypatch.setattr(job_module, "parallel_probe", failing)
+
+    code = _run(job_env, workers=2)
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "parallel probe failed" in out and "request 1 timed out" in out
+    assert job_env.popper.validations == []
+    assert store.final_runs(job_env.workdir / "bundle") == []
+    assert packed == [1]
+    assert list(job_env.workdir.glob("popper_*.tar.gz"))
+    assert (job_env.workdir / "failed.marker").is_file()
+
+
+def test_failed_hf_probe_aborts_only_when_required(job_env, monkeypatch, capsys):
+    started = []
+    _fake_store(monkeypatch, [], probe=(False, "connection refused", "network"))
+    monkeypatch.setattr(job_env.server, "start", lambda self: started.append(1) or True)
+    monkeypatch.setenv("POPPER_REQUIRE_HF", "1")
+
+    code = _run(job_env)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert started == []
+    assert job_env.popper.validations == []
+    assert (job_env.workdir / "failed.marker").is_file()
+    assert "HF write probe failed: connection refused" in captured.out + captured.err
+
+    (job_env.workdir / "failed.marker").unlink()
+    monkeypatch.delenv("POPPER_REQUIRE_HF")
+
+    code = _run(job_env)
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert started == [1]
+    assert "HF write probe failed: connection refused" in captured.out + captured.err
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_authentication_failure_of_the_hf_probe_aborts_before_vllm_without_require(
+    job_env, monkeypatch, capsys, status
+):
+    started = []
+    _fake_store(monkeypatch, [], probe=(False, f"HfHubHTTPError: {status} denied", "auth"))
+    monkeypatch.setattr(job_env.server, "start", lambda self: started.append(1) or True)
+    monkeypatch.delenv("POPPER_REQUIRE_HF", raising=False)
+
+    code = _run(job_env)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert started == []
+    assert job_env.popper.validations == []
+    assert (job_env.workdir / "failed.marker").is_file()
+    assert f"{status} denied" in captured.out + captured.err
+    assert "secret-token-value" not in captured.out + captured.err
+
+
+@pytest.mark.parametrize("kind", ["timeout", "network", "other"])
+def test_non_authentication_hf_probe_failures_only_warn_without_require(job_env, monkeypatch, capsys, kind):
+    started = []
+    _fake_store(monkeypatch, [], probe=(False, "no answer within 60 s", kind))
+    monkeypatch.setattr(job_env.server, "start", lambda self: started.append(1) or True)
+    monkeypatch.delenv("POPPER_REQUIRE_HF", raising=False)
+
+    code = _run(job_env)
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert started == [1]
+    assert not (job_env.workdir / "failed.marker").exists()
+    assert "HF write probe failed: no answer within 60 s" in captured.out + captured.err
+
+
+def test_authentication_failure_with_a_real_store_aborts_on_a_403(job_env, monkeypatch):
+    import requests
+    from huggingface_hub.errors import HfHubHTTPError
+
+    from cluster import hfstore
+
+    response = requests.Response()
+    response.status_code = 403
+
+    class Api:
+        def upload_file(self, **kwargs):
+            raise HfHubHTTPError("403 Forbidden", response=response)
+
+    monkeypatch.setenv("HF_UPLOAD_TOKEN", "secret-token-value")
+    monkeypatch.setattr(
+        job_module,
+        "HfStore",
+        lambda workdir, namespace, token=None, **kw: hfstore.HfStore(workdir, namespace, token=token, api=Api()),
+    )
+
+    assert _run(job_env) == 1
+    assert (job_env.workdir / "failed.marker").is_file()
+    assert job_env.popper.validations == []
+
+
+def test_ok_hf_probe_prints_one_line_and_continues(job_env, monkeypatch, capsys):
+    _fake_store(monkeypatch, [])
+    monkeypatch.setenv("POPPER_REQUIRE_HF", "1")
+
+    assert _run(job_env) == 0
+
+    captured = capsys.readouterr()
+    assert (captured.out + captured.err).count("HF write probe: ok") == 1
+
+
+def _failing_archive(monkeypatch, workdir):
+    from cluster.parallel import ArchiveError
+
+    def fail(out_path, fill):
+        raise ArchiveError(workdir / "popper_results_x.tar.gz", "No space left on device", 0.0)
+
+    monkeypatch.setattr(job_module, "write_archive", fail)
+
+
+def _archive_line(capsys, workdir):
+    out = capsys.readouterr().out
+    line = next(line for line in out.splitlines() if line.startswith("could not write the archive"))
+    assert str(workdir / "popper_results_x.tar.gz") in line
+    assert "No space left on device" in line and "0.0 GiB free" in line
+    assert f"the bundle in {workdir / 'bundle'} is intact and the next submission resumes from it" in line
+    return out
+
+
+def test_before_stop_survives_an_archive_error_and_keeps_the_exit_code(job_env, monkeypatch, capsys):
+    _failing_archive(monkeypatch, job_env.workdir)
+    _sigterm_at(job_env, 2)
+
+    code = _run(job_env)
+
+    assert code == 128 + signal.SIGTERM
+    assert _archive_line(capsys, job_env.workdir).count("could not write the archive") >= 1
+    assert not list(job_env.workdir.glob("popper_results_*.tar.gz"))
+    assert (job_env.workdir / "bundle" / "runs.jsonl").is_file()
+
+
+def test_final_pack_archive_error_prints_the_resume_message_and_keeps_the_exit_code(job_env, monkeypatch, capsys):
+    _failing_archive(monkeypatch, job_env.workdir)
+
+    code = _run(job_env)
+
+    assert code == 0
+    _archive_line(capsys, job_env.workdir)
+    assert not list(job_env.workdir.glob("popper_results_*.tar.gz"))
+
+
+def test_final_pack_archive_error_without_a_new_completed_run_marks_failed_and_exits_nonzero(
+    job_env, monkeypatch, capsys
+):
+    _failing_validations(job_env)
+    _failing_archive(monkeypatch, job_env.workdir)
+
+    code = _run(job_env)
+
+    assert code != 0
+    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
+    _archive_line(capsys, job_env.workdir)
+
+
+def test_before_stop_archive_error_without_a_new_completed_run_marks_failed(job_env, monkeypatch, capsys):
+    calls = []
+
+    def stop_after_errors(count):
+        calls.append(count)
+        if count == 2:
+            signal.raise_signal(signal.SIGTERM)
+        raise RuntimeError("the fake backend gave no analysis")
+
+    job_env.popper.on_validate = staticmethod(stop_after_errors)
+    _failing_archive(monkeypatch, job_env.workdir)
+
+    code = _run(job_env)
+
+    assert code == 128 + signal.SIGTERM
+    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
+    _archive_line(capsys, job_env.workdir)
+
+
+def test_before_stop_archive_error_with_progress_leaves_no_failed_marker(job_env, monkeypatch):
+    _failing_archive(monkeypatch, job_env.workdir)
+    _sigterm_at(job_env, 3)
+
+    code = _run(job_env)
+
+    assert code == 128 + signal.SIGTERM
+    assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
+
+
+def test_final_pack_archive_error_with_progress_keeps_exit_zero_and_no_failed_marker(job_env, monkeypatch):
+    _failing_archive(monkeypatch, job_env.workdir)
+
+    assert _run(job_env) == 0
+    assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
+
+
+def test_diagnostics_archive_error_marks_failed_exits_nonzero_and_does_not_raise(job_env, monkeypatch, capsys):
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: 1)
+    _failing_archive(monkeypatch, job_env.workdir)
+
+    code = _run(job_env)
+
+    assert code == 1
+    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
+    _archive_line(capsys, job_env.workdir)
+
+
+def _busy_check(monkeypatch, detail="GPU 0 has 4.0 GiB free but needs 20.0 GiB"):
+    result = {"name": "memory", "ok": False, "detail": detail, "retryable": True}
+    monkeypatch.setattr(job_module.preflight_module, "check_gpu_memory", lambda job: result)
+    return result
+
+
+def test_preflight_gpu_busy_is_retryable_without_a_failed_marker(job_env, monkeypatch, capsys):
+    busy = _busy_check(monkeypatch)
+    verdict = {"ok": False, "checks": [{"name": "disk", "ok": True, "detail": "fine"}, busy]}
+    monkeypatch.setattr(job_module.preflight_module, "run_preflight", lambda job, workdir, workers=None: verdict)
+
+    code = _run(job_env, skip_preflight=False)
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "next submission will retry" in out
+    assert "needs 20.0 GiB" in out
+    assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
+    assert job_env.popper.validations == []
+
+
+def test_preflight_failure_that_is_not_only_the_gpu_memory_still_marks_failed(job_env, monkeypatch, capsys):
+    busy = _busy_check(monkeypatch)
+    other = {"name": "disk", "ok": False, "detail": "only 1 GiB free"}
+    verdict = {"ok": False, "checks": [other, busy]}
+    monkeypatch.setattr(job_module.preflight_module, "run_preflight", lambda job, workdir, workers=None: verdict)
+
+    code = _run(job_env, skip_preflight=False)
+
+    assert code == 1
+    assert "next submission will retry" not in capsys.readouterr().out
+    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
+
+
+def test_preflight_memory_failure_without_the_retryable_flag_marks_failed(job_env, monkeypatch):
+    check = {"name": "memory", "ok": False, "detail": "the model does not fit this GPU"}
+    verdict = {"ok": False, "checks": [check]}
+    monkeypatch.setattr(job_module.preflight_module, "run_preflight", lambda job, workdir, workers=None: verdict)
+
+    assert _run(job_env, skip_preflight=False) == 1
+    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()

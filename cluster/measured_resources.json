@@ -1,0 +1,11 @@
+{
+  "rule": "constant = ceil(peak * 1.5) GiB",
+  "vllm_peak_bytes": 5112856576,
+  "job_peak_bytes": 843516477,
+  "worker_peak_bytes": 601295421,
+  "status": {
+    "vllm": "measured 2026-12-02 Docker, vLLM 0.19.1 torch 2.10.0+cu128 (production pins), Qwen3.5-0.8B, 8 concurrent requests: cgroup memory.peak 4876 MiB; 5 GiB limit served, 4 GiB OOM at startup; fixed overhead, re-measure with Qwen3.8-27B from resources.jsonl",
+    "job": "measured 2026-11-09 Docker: worker-equivalent imports + embedder 0.56 GB plus both proxies 0.23 GB",
+    "worker": "measured 2026-11-09 Docker, one POPPER worker"
+  }
+}

@@ -1,3 +1,4 @@
+import errno
 import json
 import math
 from pathlib import Path
@@ -16,6 +17,7 @@ from popper_upgrade.tests.fakes import (
     VLLM_MODEL,
     FakeUpstream,
     post_chat,
+    preferred_ports,
 )
 
 
@@ -117,6 +119,7 @@ def fake_vllm(monkeypatch):
     proxy = type("Proxy", (_FakeUsageProxy,), {"instances": []})
     monkeypatch.setattr(models_module, "VllmServer", server)
     monkeypatch.setattr(models_module, "UsageProxy", proxy)
+    monkeypatch.setattr(models_module, "choose_ports", preferred_ports)
     return server, proxy
 
 
@@ -452,3 +455,60 @@ def test_qwen_large_registry_entry_pins_non_thinking_sampling_and_the_output_cap
         "presence_penalty": 1.5,
     }
     assert (overrides["max_output_tokens"], overrides["context_margin"]) == (4096, 256)
+
+
+class _FailingServer:
+    attempts = []
+
+    def __init__(self, model, port, host="localhost", proxy_port=None, **kwargs):
+        self.port = port
+        self.failure = None
+
+    def start(self):
+        type(self).attempts.append(self.port)
+        raise self.failure
+
+    def start_proxy(self):
+        pass
+
+    def stop_proxy(self):
+        pass
+
+    def stop(self):
+        pass
+
+
+def _failing(error):
+    class Server(_FailingServer):
+        attempts = []
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.failure = error
+
+    return Server
+
+
+def test_bring_up_retries_with_new_ports_on_address_in_use(monkeypatch):
+    monkeypatch.setenv("POPPER_FAKE_BACKEND", "1")
+    server = _failing(OSError(errno.EADDRINUSE, "Address already in use"))
+    monkeypatch.setattr(models_module, "FakeVllmServer", server)
+
+    with pytest.raises(ServingError, match="could not bind serving ports"), serving_for(VLLM_MODEL):
+        pytest.fail("serving must not start")
+
+    assert len(server.attempts) == models_module.BIND_ATTEMPTS
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.ENOSPC, errno.EMFILE])
+def test_bring_up_does_not_retry_other_os_errors(monkeypatch, code):
+    monkeypatch.setenv("POPPER_FAKE_BACKEND", "1")
+    server = _failing(OSError(code, "specific failure text"))
+    monkeypatch.setattr(models_module, "FakeVllmServer", server)
+
+    with pytest.raises(OSError, match="specific failure text") as info, serving_for(VLLM_MODEL):
+        pytest.fail("serving must not start")
+
+    assert info.value.errno == code
+    assert not isinstance(info.value, ServingError)
+    assert len(server.attempts) == 1

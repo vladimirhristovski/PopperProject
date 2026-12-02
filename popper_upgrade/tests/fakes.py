@@ -9,7 +9,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import numpy as np
 import pandas as pd
 
+from popper_upgrade.serving.ports import ServingPorts
 from popper_upgrade.skills.curator import CRITERIA, CuratorDecision
+
+
+def preferred_ports(model, skip=()):
+    return ServingPorts(model["port"] - 1, model["port"], model["port"] + 1)
 
 
 class FakeEmbedder:

@@ -68,6 +68,7 @@ class Dispatcher:
         root=Path("parts"),
         liveness_interval_s=LIVENESS_INTERVAL_S,
         liveness_failures=LIVENESS_FAILURES,
+        gate=None,
     ):
         self.workers = workers
         self.command_for = command_for
@@ -82,6 +83,7 @@ class Dispatcher:
         self.root = Path(root).absolute()
         self.liveness_interval_s = liveness_interval_s
         self.liveness_failures = liveness_failures
+        self.gate = gate
 
     def run(self, pending, may_start, stop_requested, alive):
         queue = deque(tuple(key) for key in pending)
@@ -117,6 +119,8 @@ class Dispatcher:
 
     def _fill(self, queue, live, may_start, result):
         while queue and len(live) < self.workers:
+            if self.gate is not None and live and not self.gate.admit([child.proc.pid for child in live]):
+                return
             if not may_start(queue[0]):
                 queue.clear()
                 return

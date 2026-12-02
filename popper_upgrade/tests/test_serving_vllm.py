@@ -301,6 +301,8 @@ def test_command_uses_the_image_python_and_omits_quantization_when_none(monkeypa
 
 def test_launch_server_does_not_start_when_memory_cannot_fit(monkeypatch):
     monkeypatch.setattr(vllm_module, "detect_vram_gb", lambda: 24.0)
+    monkeypatch.setattr(vllm_module, "query_gpu_memory", lambda: None)
+    monkeypatch.setattr(vllm_module, "gpu_processes", lambda target=None: [])
     monkeypatch.setattr(vllm_module.subprocess, "Popen", lambda *a, **k: pytest.fail("must not launch"))
     server = vllm_module.ModelVllmServer("org/m", 8000, launch=_model(serving=SERVING))
 

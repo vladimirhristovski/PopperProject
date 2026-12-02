@@ -1,10 +1,12 @@
 #!/bin/bash
 #SBATCH --job-name=popper
 #SBATCH --gres=gpu:1
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=64G
+#SBATCH --cpus-per-task=@CPUS@
+#SBATCH --mem=@MEM@G
 #SBATCH --time=24:00:00
 #SBATCH --output=popper_%j.log
+#SBATCH --signal=B:TERM@900
+#SBATCH --open-mode=append
 
 set -euo pipefail
 
@@ -22,4 +24,4 @@ if [ "${POPPER_AUTO_RESUBMIT:-0}" = "1" ]; then
     sbatch --dependency=afterany:$SLURM_JOB_ID "$0"
 fi
 
-singularity run --nv popper_qwen.sif --max-hours 22
+exec singularity run --nv popper_qwen.sif --max-hours 22

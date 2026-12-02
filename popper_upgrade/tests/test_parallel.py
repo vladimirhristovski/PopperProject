@@ -1,3 +1,5 @@
+import errno
+import hashlib
 import json
 import shutil
 import signal
@@ -6,9 +8,12 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from cluster import parallel, store, worker
 from cluster.dispatch import part_id
-from cluster.resourcelog import RESOURCE_LOG, ResourceLog
+from cluster.memgate import MemoryGate
+from cluster.resourcelog import RESOURCE_LOG, ResourceLog, process_table
 
 KEY = ("m", "baseline", "gender_bias", "hypothesis one", 0, False)
 OTHER_KEY = ("m", "baseline", "gender_bias", "hypothesis two", 1, True)
@@ -302,7 +307,13 @@ class Rig:
         self.children = {}
         self.hf = SimpleNamespace(enqueue=lambda *args: self.enqueued.append(args))
         self.enqueued = []
-        self.options = {"popen": self.popen, "clock": self.clock, "sleep": self.clock.sleep, "kill_group": self.kill}
+        self.options = {
+            "popen": self.popen,
+            "clock": self.clock,
+            "sleep": self.clock.sleep,
+            "kill_group": self.kill,
+            "gate": None,
+        }
 
     def popen(self, command, **kwargs):
         self.commands.append(command)
@@ -581,6 +592,43 @@ def test_resource_log_sample_reads_cgroup_and_proc(tmp_path):
     }
 
 
+def test_process_table_lists_processes_with_group_rss_and_uid_filter(tmp_path):
+    proc = tmp_path / "proc"
+    _process(proc, 200, ["python", "-m", "cluster.worker"], 200, 2048)
+    _process(proc, 201, ["child"], 200, 1024)
+    _process(proc, 300, ["other"], 300, 5, uid=0)
+    (proc / "self").mkdir()
+
+    mine = process_table(proc, UID)
+
+    table = sorted((pid, group, rss) for pid, group, _, rss, _ in mine)
+    assert table == [(200, 200, 2048 * 1024), (201, 200, 1024 * 1024)]
+    assert {row[0] for row in process_table(proc, None)} == {200, 201, 300}
+    assert process_table(tmp_path / "nothing", UID) is None
+
+
+def test_build_parallel_gates_with_a_memory_gate_unless_options_supply_one(tmp_path, monkeypatch):
+    seen = []
+
+    class Spy:
+        def __init__(self, *args, **kwargs):
+            seen.append(kwargs.get("gate", "default"))
+
+        def run(self, *args):
+            return {}
+
+    monkeypatch.setattr(parallel, "Dispatcher", Spy)
+    rig = Rig(tmp_path)
+    rig.run(rig.build(), [])
+    rig.options.pop("gate")
+    rig.run(rig.build(), [])
+    sentinel = object()
+    rig.options["gate"] = sentinel
+    rig.run(rig.build(), [])
+
+    assert seen[0] is None and isinstance(seen[1], MemoryGate) and seen[2] is sentinel
+
+
 def test_resource_log_sample_uses_the_given_vllm_pid_and_worker_counter(tmp_path):
     proc = tmp_path / "proc"
     _process(proc, 55, ["server"], 55, 10)
@@ -718,3 +766,60 @@ def test_empty_part_dir_before_the_worker_writes_is_a_row_less_exit(tmp_path):
     (row,) = store.final_runs(rig.bundle)
     assert row["status"] == "error" and "exited with code 2 before recording a run" in row["error"]
     assert not (rig.bundle / "parts" / part_id(KEY)).exists()
+
+
+def _tree_hashes(root):
+    return {
+        str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file()
+    }
+
+
+def test_write_archive_failure_removes_the_temp_and_raises_archive_error(tmp_path):
+    target = tmp_path / "out" / "result.tar.gz"
+
+    def fill(tar):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with pytest.raises(parallel.ArchiveError) as caught:
+        parallel.write_archive(target, fill)
+
+    error = caught.value
+    assert isinstance(error, OSError)
+    assert error.path == target
+    assert "No space left on device" in error.reason
+    assert error.free_gib >= 0
+    assert str(target) in str(error) and "GiB free" in str(error)
+    assert not list(target.parent.glob("*.tmp")) and not target.exists()
+
+
+def test_write_archive_failure_keeps_an_existing_archive(tmp_path):
+    target = tmp_path / "result.tar.gz"
+    target.write_bytes(b"previous")
+
+    with pytest.raises(parallel.ArchiveError):
+        parallel.write_archive(target, lambda tar: (_ for _ in ()).throw(OSError(errno.ENOSPC, "full")))
+
+    assert target.read_bytes() == b"previous"
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_merge_part_with_a_full_disk_leaves_the_bundle_byte_identical(tmp_path, monkeypatch):
+    bundle = _directory(tmp_path / "bundle", [_row("r0", "completed")], trajectories=["r0"])
+    part = _directory(tmp_path / "part", [_row("r1", "completed")], trajectories=["r1"])
+    before = _tree_hashes(bundle)
+    calls = []
+
+    def full_disk(path, rows):
+        calls.append(path)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(store, "write_lines", full_disk)
+
+    with pytest.raises(OSError):
+        parallel.merge_part(bundle, part)
+
+    assert calls
+    assert _tree_hashes(bundle) == before
+    assert not [path for path in bundle.iterdir() if path.name.startswith(".")]

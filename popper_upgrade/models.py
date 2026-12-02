@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import os
 import socket
 from pathlib import Path
@@ -10,6 +11,7 @@ from popper_upgrade.serving.anthropic import AnthropicProxy
 from popper_upgrade.serving.fake import FakeVllmServer
 from popper_upgrade.serving.logs import PROXY_LOG, VLLM_LOG, LogTrimmer, UpstreamErrors, capture_proxy_log
 from popper_upgrade.serving.ollama_proxy import DEFAULT_UPSTREAM, OllamaProxy
+from popper_upgrade.serving.ports import NoFreePorts, choose_ports, port_free
 from popper_upgrade.serving.rewrite import request_rewriter
 from popper_upgrade.serving.usage import UsageCounter, UsageProxy, identity_request, identity_response
 from popper_upgrade.serving.vllm import ModelVllmServer, VllmServer, has_launch_overrides
@@ -19,6 +21,7 @@ HOSTED_BACKENDS = ("anthropic", "openai")
 COMPATIBLE_BACKEND = "openai_compatible"
 ANTHROPIC_BACKEND = "anthropic_messages"
 PROXIED_BACKENDS = (COMPATIBLE_BACKEND, ANTHROPIC_BACKEND)
+BIND_ATTEMPTS = 2
 POPPER_HOSTED_PREFIXES = ("claude-", "gpt-", "o1")
 
 
@@ -112,10 +115,53 @@ def attach_serving(model, upstream_port=None):
         proxy.stop()
 
 
+class _PortLost(OSError):
+    pass
+
+
+def _bring_up(model, server_class, extra, counter, ports):
+    counter.port = ports.usage
+    counter.upstream_port = ports.stock
+    print(f"Serving ports: vLLM {ports.vllm}, usage proxy {ports.usage}, stock proxy {ports.stock}")
+    server = server_class(model["served_model_id"], ports.vllm, proxy_port=ports.stock, **extra)
+    usage_proxy = UsageProxy(ports.usage, ports.stock, counter, **_proxy_options(model))
+    try:
+        try:
+            started = server.start()
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise
+            raise _PortLost(str(e)) from e
+        if not started:
+            process = getattr(server, "vllm_proc", None)
+            if process is not None and process.poll() is not None and not port_free(ports.vllm):
+                raise _PortLost(f"port {ports.vllm} was taken before vLLM could bind it")
+            raise ServingError(f"vLLM did not start for {model['name']}")
+        try:
+            server.start_proxy()
+            usage_proxy.start()
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise
+            raise _PortLost(str(e)) from e
+    except BaseException:
+        _stop_stack(server, usage_proxy)
+        raise
+    return server, usage_proxy
+
+
+def _stop_stack(server, usage_proxy):
+    server.stop()
+    usage_proxy.stop()
+    server.stop_proxy()
+    proxy_server = getattr(server, "_proxy_server", None)
+    if proxy_server is not None:
+        proxy_server.server_close()
+
+
 @contextlib.contextmanager
 def _serve_vllm(model, log_dir=None):
     counter = UsageCounter()
-    counter.port = model["port"]
     server_class = FakeVllmServer if os.environ.get("POPPER_FAKE_BACKEND") else VllmServer
     extra = {}
     overridden = has_launch_overrides(model)
@@ -128,19 +174,25 @@ def _serve_vllm(model, log_dir=None):
     if log_dir is not None:
         trimmer = LogTrimmer([Path(log_dir) / VLLM_LOG, Path(log_dir) / PROXY_LOG])
         counter.error_log = UpstreamErrors(Path(log_dir) / VLLM_LOG, trimmer)
-    server = server_class(model["served_model_id"], model["port"] - 1, proxy_port=model["port"] + 1, **extra)
-    usage_proxy = UsageProxy(model["port"], model["port"] + 1, counter, **_proxy_options(model))
     with _proxy_log(log_dir), _trimming(trimmer):
+        tried = []
+        stack = None
+        while stack is None:
+            try:
+                ports = choose_ports(model, tried)
+            except NoFreePorts as e:
+                raise ServingError(str(e)) from e
+            tried.append(ports)
+            try:
+                stack = _bring_up(model, server_class, extra, counter, ports)
+            except _PortLost as e:
+                if len(tried) >= BIND_ATTEMPTS:
+                    raise ServingError(f"could not bind serving ports {tuple(ports)} for {model['name']}: {e}") from e
+        server, usage_proxy = stack
         try:
-            if not server.start():
-                raise ServingError(f"vLLM did not start for {model['name']}")
-            server.start_proxy()
-            usage_proxy.start()
             yield counter
         finally:
-            server.stop()
-            usage_proxy.stop()
-            server.stop_proxy()
+            _stop_stack(server, usage_proxy)
 
 
 @contextlib.contextmanager

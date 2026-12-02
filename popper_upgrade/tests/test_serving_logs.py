@@ -8,7 +8,7 @@ import popper_upgrade.models as models_module
 import popper_upgrade.serving.vllm as vllm_module
 from popper_upgrade.serving import logs
 from popper_upgrade.serving.usage import UsageCounter
-from popper_upgrade.tests.fakes import FakePopper
+from popper_upgrade.tests.fakes import FakePopper, preferred_ports
 from popper_upgrade.tests.test_session import _session, _spec, fake_popper  # noqa: F401
 
 CONTEXT_ERROR = (
@@ -112,6 +112,7 @@ def test_model_server_writes_vllm_output_to_the_log(monkeypatch, tmp_path):
 
     monkeypatch.setattr(vllm_module.subprocess, "Popen", popen)
     monkeypatch.setattr(vllm_module, "detect_vram_gb", lambda: 40.0)
+    monkeypatch.setattr(vllm_module, "query_gpu_memory", lambda: None)
     log_path = tmp_path / "vllm.log"
     server = vllm_module.ModelVllmServer("org/m", 8000, launch={"name": "m"}, log_path=log_path)
 
@@ -126,6 +127,7 @@ def test_model_server_without_a_log_path_inherits_output(monkeypatch):
     calls = []
     monkeypatch.setattr(vllm_module.subprocess, "Popen", lambda cmd, **kwargs: calls.append(kwargs) or _Proc())
     monkeypatch.setattr(vllm_module, "detect_vram_gb", lambda: 40.0)
+    monkeypatch.setattr(vllm_module, "query_gpu_memory", lambda: None)
 
     vllm_module.ModelVllmServer("org/m", 8000, launch={"name": "m"}).start()
 
@@ -173,6 +175,7 @@ def recording(monkeypatch):
     _RecordingServer.instances = []
     monkeypatch.setattr(models_module, "ModelVllmServer", _RecordingServer)
     monkeypatch.setattr(models_module, "UsageProxy", _IdleProxy)
+    monkeypatch.setattr(models_module, "choose_ports", preferred_ports)
     return _RecordingServer
 
 
@@ -300,6 +303,7 @@ def _launch_argv(monkeypatch, make_server, smi):
 
     monkeypatch.setattr(vllm_module.subprocess, "Popen", popen)
     monkeypatch.setattr(vllm_module.subprocess, "run", run)
+    monkeypatch.setattr(vllm_module, "query_gpu_memory", lambda: None)
     monkeypatch.setenv("PYTHONPATH", "dropped")
     monkeypatch.delenv("POPPER_VLLM_PYTHON", raising=False)
     assert make_server().start() is False

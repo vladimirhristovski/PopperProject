@@ -1,18 +1,40 @@
+import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 GIB = 1024**3
 MIB = 1024**2
+SAFETY = 1.5
+MEASURED_FILE = Path(__file__).resolve().parent / "measured_resources.json"
 VLLM_CPUS = 6
-VLLM_MEM = 16 * GIB
 JOB_CPUS = 1
-JOB_MEM = 2 * GIB
 WORKER_CPUS = 1
-WORKER_MEM = 2 * GIB
 DEFAULT_WORKERS = 8
 UNLIMITED = 1 << 60
-REFUSAL_LINES = ("#SBATCH --cpus-per-task=16", "#SBATCH --mem=64G")
+CGROUP_ROOT_ENV = "POPPER_CGROUP_ROOT"
+DEFAULT_CGROUP_ROOT = "/sys/fs/cgroup"
+
+
+def load_measured(path=MEASURED_FILE):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def reserve(peak_bytes, fallback):
+    if peak_bytes is None:
+        return fallback
+    return max(1, math.ceil(peak_bytes * SAFETY / GIB)) * GIB
+
+
+_MEASURED = load_measured()
+VLLM_MEM = reserve(_MEASURED.get("vllm_peak_bytes"), 16 * GIB)
+JOB_MEM = reserve(_MEASURED.get("job_peak_bytes"), 2 * GIB)
+WORKER_MEM = reserve(_MEASURED.get("worker_peak_bytes"), 2 * GIB)
 
 
 def _read(path):
@@ -124,16 +146,91 @@ def _directory_memory(directory):
     return None
 
 
-def _cgroup_memory(root, proc):
+@dataclass
+class MemoryState:
+    limit: int
+    working_set: int
+    directory: Path
+
+
+def _binding_memory(root, proc):
     dirs = job_cgroup(root, proc)
     found = [
-        limit
+        (limit, key, directory)
         for key in ("v2", "memory")
         if key in dirs
         for directory in _ancestors(dirs[key], root)
         if (limit := _directory_memory(directory)) is not None
     ]
-    return min(found, default=None)
+    return min(found, key=lambda entry: entry[0], default=None)
+
+
+def _cgroup_memory(root, proc):
+    binding = _binding_memory(root, proc)
+    return None if binding is None else binding[0]
+
+
+def _stat_value(directory, name):
+    for line in (_read(directory / "memory.stat") or "").splitlines():
+        key, _, value = line.partition(" ")
+        if key == name:
+            return _int(value.strip()) or 0
+    return 0
+
+
+BREAKDOWN_KEYS = {
+    "anon": ("anon", "total_rss"),
+    "active_file": ("active_file", "total_active_file"),
+    "inactive_file": ("inactive_file", "total_inactive_file"),
+}
+
+
+def memory_breakdown(directory):
+    return {
+        name: max(_stat_value(Path(directory), key) for key in keys) for name, keys in BREAKDOWN_KEYS.items()
+    }
+
+
+def _gate_root(root):
+    if root is not None:
+        return root
+    if os.environ.get("POPPER_FAKE_BACKEND"):
+        return os.environ.get(CGROUP_ROOT_ENV, DEFAULT_CGROUP_ROOT)
+    return DEFAULT_CGROUP_ROOT
+
+
+def memory_state(root=None, proc="/proc"):
+    root = _gate_root(root)
+    binding = _binding_memory(root, proc)
+    if binding is None:
+        return None
+    limit, key, directory = binding
+    current, inactive = (
+        ("memory.current", "inactive_file") if key == "v2" else ("memory.usage_in_bytes", "total_inactive_file")
+    )
+    used = _int(_read(directory / current))
+    if used is None:
+        return None
+    return MemoryState(limit, max(0, used - _stat_value(directory, inactive)), directory)
+
+
+def _some_avg10(path):
+    for line in (_read(path) or "").splitlines():
+        if line.startswith("some "):
+            for field in line.split()[1:]:
+                name, _, value = field.partition("=")
+                if name == "avg10":
+                    try:
+                        return float(value)
+                    except ValueError:
+                        return None
+    return None
+
+
+def memory_pressure_avg10(root=None, proc="/proc"):
+    root = _gate_root(root)
+    binding = _binding_memory(root, proc)
+    return None if binding is None else _some_avg10(binding[2] / "memory.pressure")
 
 
 def _slurm_memory(environ):
@@ -180,6 +277,30 @@ def worker_fit(cpus, mem_bytes, fake_backend=False):
     return max(0, fit) if fake_backend else fit
 
 
+def required_mem_gib(workers, fake_backend=False):
+    vllm_mem = 0 if fake_backend else VLLM_MEM
+    return math.ceil((vllm_mem + JOB_MEM + workers * WORKER_MEM) / GIB)
+
+
+def required_cpus(workers):
+    return VLLM_CPUS + JOB_CPUS + workers * WORKER_CPUS
+
+
+def _sbatch_lines(workers):
+    return (f"#SBATCH --cpus-per-task={required_cpus(workers)}", f"#SBATCH --mem={required_mem_gib(workers)}G")
+
+
+def refusal_lines(requested):
+    lines = ("minimum for 1 worker:", *_sbatch_lines(1))
+    if requested > 1:
+        lines += (f"recommended for {requested} workers:", *_sbatch_lines(requested))
+    return lines
+
+
+def render_sbatch(template_text, workers=DEFAULT_WORKERS):
+    return template_text.replace("@MEM@", str(required_mem_gib(workers))).replace("@CPUS@", str(required_cpus(workers)))
+
+
 @dataclass
 class WorkerPlan:
     requested: int
@@ -204,7 +325,7 @@ def plan_workers(requested, cpus=None, mem_bytes=None, fake_backend=None):
     if refuse:
         message = (
             f"{requested} workers were requested but this allocation ({seen}) cannot hold the model server "
-            f"and even one worker. Please request at least:\n" + "\n".join(REFUSAL_LINES)
+            f"and even one worker. Please request at least:\n" + "\n".join(refusal_lines(requested))
         )
     elif fit < requested:
         message = f"{requested} workers were requested but {seen} fit {max(fit, 1)}; running {workers}"

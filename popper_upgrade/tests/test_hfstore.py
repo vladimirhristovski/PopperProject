@@ -1,20 +1,26 @@
 import io
 import json
+import socket
 import tarfile
 import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+import requests
+
 from cluster import hfstore
 
 
 class FakeApi:
-    def __init__(self, fail_times=0, unreachable=False, remote=()):
+    def __init__(self, fail_times=0, unreachable=False, remote=(), block=None):
         self.fail_times = fail_times
         self.unreachable = unreachable
         self.remote = list(remote)
+        self.block = block
         self.uploaded = []
+        self.deleted = []
         self.created = []
         self.calls = []
 
@@ -23,11 +29,19 @@ class FakeApi:
 
     def upload_file(self, *, path_or_fileobj, path_in_repo, repo_id, repo_type=None, **kwargs):
         self.calls.append(("upload", repo_id, repo_type))
+        if self.block is not None:
+            self.block.wait()
         if self.fail_times > 0:
             self.fail_times -= 1
             raise RuntimeError("boom SECRET")
         self.uploaded.append(path_in_repo)
         self.remote.append(path_in_repo)
+
+    def delete_file(self, path_in_repo, repo_id, *, repo_type=None, **kwargs):
+        self.calls.append(("delete", repo_id, repo_type))
+        self.deleted.append(path_in_repo)
+        if path_in_repo in self.remote:
+            self.remote.remove(path_in_repo)
 
     def list_repo_files(self, repo_id, *, repo_type=None, **kwargs):
         self.calls.append(("list", repo_id, repo_type))
@@ -368,3 +382,123 @@ def test_learn_upload_skips_an_identical_remote_freeze_and_uploads_when_absent(t
     assert other.flush(timeout=5) is True
     assert fresh.uploaded == ["snap/learn.tar.gz"]
     other.close()
+
+
+def test_probe_write_uploads_then_deletes_in_the_run_namespace(tmp_path):
+    api = FakeApi()
+    store = hfstore.HfStore(tmp_path, "ns", token="tok", api=api)
+
+    assert store.probe_write() == (True, "ok", None)
+
+    assert len(api.uploaded) == 1
+    assert api.uploaded[0].startswith("ns/probe/") and api.uploaded[0].endswith(".txt")
+    assert api.deleted == api.uploaded
+    assert api.remote == []
+    assert [call[0] for call in api.calls] == ["upload", "delete"]
+    assert store._pushed == set()
+
+
+def test_probe_write_reports_without_raising_and_redacts(tmp_path):
+    api = FakeApi(fail_times=1)
+    store = hfstore.HfStore(tmp_path, "ns", token="SECRET", api=api)
+
+    ok, detail, kind = store.probe_write()
+
+    assert ok is False
+    assert kind == "other"
+    assert "boom" in detail and "SECRET" not in detail and "***" in detail
+    assert api.deleted == []
+
+
+def test_probe_write_reports_a_failed_delete(tmp_path):
+    api = FakeApi()
+
+    def refuse(path_in_repo, repo_id, **kwargs):
+        raise PermissionError("no delete SECRET")
+
+    api.delete_file = refuse
+    store = hfstore.HfStore(tmp_path, "ns", token="SECRET", api=api)
+
+    ok, detail, kind = store.probe_write()
+
+    assert ok is False
+    assert kind == "other"
+    assert "no delete" in detail and "SECRET" not in detail
+
+
+def test_probe_write_returns_within_the_timeout_when_hf_hangs(tmp_path):
+    release = threading.Event()
+    store = hfstore.HfStore(tmp_path, "ns", token="tok", api=FakeApi(block=release))
+    started = time.monotonic()
+
+    ok, detail, kind = store.probe_write(timeout=0.2)
+
+    release.set()
+    assert time.monotonic() - started < 2
+    assert ok is False
+    assert kind == "timeout"
+    assert "no answer within 0.2 s" in detail
+
+
+def test_probe_write_is_skipped_without_a_token(tmp_path):
+    api = FakeApi()
+    store = hfstore.HfStore(tmp_path, "ns", token=None, api=api)
+
+    assert store.probe_write() == (True, "skipped: no token", None)
+    assert api.calls == []
+
+
+def _http_error(status):
+    from huggingface_hub.errors import HfHubHTTPError
+
+    response = requests.Response()
+    response.status_code = status
+    return HfHubHTTPError(f"{status} SECRET", response=response)
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        (_http_error(401), "auth"),
+        (_http_error(403), "auth"),
+        (_http_error(500), "other"),
+        (_http_error(429), "other"),
+        (ConnectionError("down"), "network"),
+        (TimeoutError("slow"), "timeout"),
+        (socket.gaierror("no name"), "network"),
+        (requests.exceptions.ConnectionError("refused"), "network"),
+        (requests.exceptions.ReadTimeout("slow"), "timeout"),
+        (PermissionError("denied"), "other"),
+        (RuntimeError("odd"), "other"),
+    ],
+)
+def test_probe_write_classifies_the_failure(tmp_path, error, kind):
+    api = FakeApi()
+
+    def refuse(**kwargs):
+        raise error
+
+    api.upload_file = refuse
+    store = hfstore.HfStore(tmp_path, "ns", token="SECRET", api=api)
+
+    ok, detail, found = store.probe_write()
+
+    assert (ok, found) == (False, kind)
+    assert "SECRET" not in detail
+
+
+def test_probe_write_classifies_a_wrapped_http_error_by_its_cause(tmp_path):
+    api = FakeApi()
+
+    def refuse(**kwargs):
+        raise RuntimeError("upload failed") from _http_error(403)
+
+    api.upload_file = refuse
+    store = hfstore.HfStore(tmp_path, "ns", token="SECRET", api=api)
+
+    assert store.probe_write()[2] == "auth"
+
+
+def test_probe_constants():
+    assert hfstore.PROBE_TIMEOUT_S == 60
+    assert hfstore.REQUIRE_HF_ENV == "POPPER_REQUIRE_HF"

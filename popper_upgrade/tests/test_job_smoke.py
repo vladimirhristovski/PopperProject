@@ -1,5 +1,6 @@
 import contextlib
 import json
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +28,13 @@ class KeptApi(FakeApi):
 
     def upload_file(self, *, path_or_fileobj, path_in_repo, **kwargs):
         super().upload_file(path_or_fileobj=path_or_fileobj, path_in_repo=path_in_repo, **kwargs)
-        self.blobs[path_in_repo] = Path(path_or_fileobj).read_bytes()
+        self.blobs[path_in_repo] = (
+            path_or_fileobj if isinstance(path_or_fileobj, bytes) else Path(path_or_fileobj).read_bytes()
+        )
+
+    def delete_file(self, path_in_repo, repo_id, **kwargs):
+        super().delete_file(path_in_repo, repo_id, **kwargs)
+        self.blobs.pop(path_in_repo, None)
 
     def hf_hub_download(self, repo_id, filename, *, repo_type=None, local_dir=None, **kwargs):
         if self.fail_downloads:
@@ -73,6 +80,7 @@ def smoke_env(job_env, monkeypatch):
         lambda *args, **kwargs: original(*args, dispatcher_options={"popen": popen, "poll_s": 0}, **kwargs),
     )
     monkeypatch.setattr(job_module, "plan_workers", lambda requested: _plan(requested))
+    monkeypatch.setattr(job_module, "parallel_probe", lambda *args: None)
     monkeypatch.setattr(worker, "Embedder", FakeEmbedder)
     monkeypatch.setattr(worker, "server_responding", lambda port: True)
     monkeypatch.setattr(worker, "attach_serving", attach)
@@ -150,7 +158,8 @@ def test_smoke_namespace_never_matches_the_real_round(smoke_env):
     uploaded = smoke_env.api.uploaded
     assert uploaded and all(path.startswith(f"{NAMESPACE}/") for path in uploaded)
     assert not [path for path in uploaded if path.startswith(f"{BASE_ID}/")]
-    assert {path.split("/", 1)[1].split("/")[0] for path in uploaded} == {"parts", "archives", "learn.tar.gz"}
+    assert {path.split("/", 1)[1].split("/")[0] for path in uploaded} == {"parts", "archives", "learn.tar.gz", "probe"}
+    assert sorted(smoke_env.api.deleted) == sorted(path for path in uploaded if "/probe/" in path)
     assert len([path for path in uploaded if "/parts/" in path]) == 2
 
 
@@ -176,6 +185,37 @@ def test_smoke_without_a_token_skips_hf_reports_it_and_passes(smoke_env, monkeyp
     assert "HF steps skipped: no Hugging Face upload token" in out
     assert smoke_env.api.uploaded == []
     assert (smoke_env.workdir / "bundle" / "runs.jsonl").is_file()
+
+
+def test_smoke_finds_a_token_that_sits_only_in_the_parent_of_its_workdir(smoke_env, monkeypatch, capsys):
+    monkeypatch.delenv("HF_UPLOAD_TOKEN")
+    (smoke_env.workdir.parent / "hf_upload_token.txt").write_text("parent-token-value", encoding="utf-8")
+
+    assert _smoke(smoke_env) == 0
+
+    captured = capsys.readouterr()
+    assert _verdicts(captured.out) == ["SMOKE PASS"]
+    assert "HF steps skipped" not in captured.out
+    assert "bundle deleted" in captured.out
+    assert smoke_env.api.uploaded
+    assert "parent-token-value" not in captured.out + captured.err
+    assert f"{smoke_env.workdir.parent.resolve()}: found hf_upload_token.txt" in captured.err
+
+
+def test_smoke_keeps_the_parent_hf_home_and_makes_no_second_download_dir(smoke_env, monkeypatch, capsys):
+    parent_home = smoke_env.workdir.parent / "parent_hf"
+    parent_home.mkdir()
+    monkeypatch.setenv("HF_HOME", str(parent_home))
+    seen = []
+    original = job_module.apply_hf_home
+    monkeypatch.setattr(job_module, "apply_hf_home", lambda *args, **kwargs: seen.append(original(*args, **kwargs)))
+
+    assert _smoke(smoke_env) == 0
+
+    assert seen and set(seen) == {parent_home.resolve()}
+    assert os.environ["HF_HOME"] == str(parent_home.resolve())
+    assert not (smoke_env.workdir / "hf_cache").exists()
+    assert _verdicts(capsys.readouterr().out) == ["SMOKE PASS"]
 
 
 @pytest.mark.parametrize("step", ["resources", "run", "hf upload", "restore"])

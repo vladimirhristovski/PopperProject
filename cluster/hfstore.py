@@ -1,18 +1,20 @@
 import json
 import os
 import queue
+import socket
 import sys
 import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
+
+from cluster.discover import find_token
 
 DEFAULT_REPO = "vladimirhristovski/popper-qwen-results"
 LEDGER = "hf_uploaded.json"
-TOKEN_ENV = "HF_UPLOAD_TOKEN"
 REPO_ENV = "POPPER_HF_REPO"
-TOKEN_FILES = ("hf_upload_token.txt", "hf_upload_token")
 SUFFIX = ".tar.gz"
 KINDS = ("parts", "archives", "learn")
 REPO_TYPE = "dataset"
@@ -20,24 +22,18 @@ MAX_BACKOFF_S = 600
 CLOSE_JOIN_S = 5
 LIST_TIMEOUT_S = 60
 TRANSFER_TIMEOUT_S = 1800
+PROBE_TIMEOUT_S = 60
+REQUIRE_HF_ENV = "POPPER_REQUIRE_HF"
 LEARN_FILE = f"learn{SUFFIX}"
 RESULTS_PATTERN = f"popper_results_*{SUFFIX}"
 FREEZE_FILE = "freeze.json"
 TOO_MANY_REQUESTS = 429
+AUTH_STATUSES = (401, 403)
+AUTH, TIMEOUT, NETWORK, OTHER = "auth", "timeout", "network", "other"
 
 
 def resolve_token(workdir, env=None):
-    env = os.environ if env is None else env
-    token = (env.get(TOKEN_ENV) or "").strip()
-    if token:
-        return token
-    for name in TOKEN_FILES:
-        path = Path(workdir) / name
-        if path.is_file():
-            token = path.read_text(encoding="utf-8-sig").strip()
-            if token:
-                return token
-    return None
+    return find_token(workdir, env=env, log=lambda line: None)[0]
 
 
 def redact(text, token):
@@ -78,6 +74,37 @@ def _retry_after(exc):
         return min(MAX_BACKOFF_S, max(0.0, float(response.headers.get("Retry-After"))))
     except (AttributeError, TypeError, ValueError):
         return None
+
+
+def _status(exc):
+    return getattr(getattr(exc, "response", None), "status_code", None)
+
+
+def _kind(exc):
+    import requests
+
+    if _status(exc) in AUTH_STATUSES:
+        return AUTH
+    if getattr(exc, "response", None) is not None:
+        return OTHER
+    if isinstance(exc, (TimeoutError, requests.exceptions.Timeout)):
+        return TIMEOUT
+    if isinstance(exc, (ConnectionError, socket.gaierror, requests.exceptions.ConnectionError)):
+        return NETWORK
+    return OTHER
+
+
+def classify(exc):
+    seen = set()
+    chain = []
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        chain.append(exc)
+        exc = exc.__cause__ or exc.__context__
+    kinds = [_kind(item) for item in chain]
+    if AUTH in kinds:
+        return AUTH
+    return kinds[0]
 
 
 def _freeze_id(path):
@@ -161,6 +188,25 @@ class HfStore:
             self._log(f"unreachable: {type(exc).__name__}: {exc}")
             return False
         return True
+
+    def probe_write(self, timeout=PROBE_TIMEOUT_S):
+        if not self.enabled:
+            return True, "skipped: no token", None
+        remote = f"{self.namespace}/probe/{uuid.uuid4()}.txt"
+        try:
+            api = self._client()
+            _bounded(
+                api.upload_file,
+                timeout,
+                path_or_fileobj=b"ok",
+                path_in_repo=remote,
+                repo_id=self.repo_id,
+                repo_type=REPO_TYPE,
+            )
+            _bounded(api.delete_file, timeout, remote, self.repo_id, repo_type=REPO_TYPE)
+        except Exception as exc:
+            return False, redact(f"{type(exc).__name__}: {exc}", self.token), classify(exc)
+        return True, "ok", None
 
     def enqueue(self, kind, name, path):
         if not self.enabled:
