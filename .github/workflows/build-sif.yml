@@ -335,7 +335,7 @@ jobs:
         run: |
           mkdir -p "${RUNNER_TEMP}/ports"
           cd "${RUNNER_TEMP}/ports"
-          python3 -c "import socket, time; held = [socket.socket() for _ in range(3)]; [s.bind(('0.0.0.0', p)) for s, p in zip(held, (8000, 8001, 8002))]; [s.listen() for s in held]; print('holding', flush=True); time.sleep(3600)" > holder.txt &
+          python3 -c "import socket, time; held = [socket.socket() for _ in range(3)]; [s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1) for s in held]; [s.bind(('0.0.0.0', p)) for s, p in zip(held, (8000, 8001, 8002))]; [s.listen() for s in held]; print('holding', flush=True); time.sleep(3600)" > holder.txt &
           HOLDER=$!
           for _ in $(seq 1 60); do grep -q holding holder.txt && break; sleep 1; done
           grep -q holding holder.txt

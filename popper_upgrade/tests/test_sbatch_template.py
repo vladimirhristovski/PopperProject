@@ -218,6 +218,7 @@ def test_gates_twelve_to_fourteen_assert_the_specific_lines_after_gate_eleven():
     twelve, thirteen, fourteen = (
         next(run for name, run in steps.items() if name.startswith(f"Gate {n},")) for n in (12, 13, 14)
     )
+    assert "SO_REUSEADDR" in twelve.split("s.bind")[0]
     for gate in (twelve, thirteen, fourteen):
         assert "POPPER_FAKE_BACKEND=1" in gate and "apptainer run" in gate and "--skip-preflight" in gate
         assert "Traceback" in gate and "|| RC=$?" in gate and 'test "${RC}" -eq 0' in gate
