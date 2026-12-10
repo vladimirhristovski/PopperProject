@@ -95,6 +95,16 @@ class BundleSink:
             if row.get("experiment_id") == experiment_id and row.get("status") == "completed"
         }
 
+    def completed_run_errors(self, experiment_id):
+        runs = {}
+        for row in _read_lines(self._dir / RUNS):
+            runs[row["id"]] = {**runs.get(row["id"], {}), **row}
+        return [
+            row.get("error")
+            for row in runs.values()
+            if row.get("experiment_id") == experiment_id and row.get("status") == "completed"
+        ]
+
     def create_run(self, config):
         row = {"status": "running", "environment": "cluster", "created_at": _now(), **config}
         row.setdefault("id", str(uuid.uuid4()))

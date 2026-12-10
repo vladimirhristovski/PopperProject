@@ -25,6 +25,12 @@ class RunRepository:
         ).fetchall()
         return {run_key(row) for row in rows}
 
+    def completed_run_errors(self, experiment_id):
+        rows = self._conn.execute(
+            "select error from runs.runs where experiment_id = %s and status = 'completed'", (experiment_id,)
+        ).fetchall()
+        return [row["error"] for row in rows]
+
     def model_costs(self, model_name):
         rows = self._conn.execute(
             "select status, cost_usd, arm from runs.runs where model_name = %s", (model_name,)

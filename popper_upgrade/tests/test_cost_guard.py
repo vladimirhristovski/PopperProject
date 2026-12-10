@@ -44,9 +44,11 @@ def paid(monkeypatch):
 
     monkeypatch.setattr(module, "RunSession", Session)
     monkeypatch.setattr(module, "serving_for", serving)
-    monkeypatch.setattr(
-        module, "build_agents", lambda kwargs, skills, reviewer, extractor: (object() if skills else None, None, None)
-    )
+
+    def agents(kwargs, skills, reviewer, extractor, guided=False):
+        return (object() if skills else None, None, None)
+
+    monkeypatch.setattr(module, "build_agents", agents)
     state.guard = lambda: CostGuard(lambda name: list(state.history), out=state.lines.append)
     return state
 

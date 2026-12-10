@@ -1,6 +1,7 @@
 import contextlib
 import json
 from collections import Counter
+from dataclasses import replace
 
 import pytest
 
@@ -9,6 +10,7 @@ from popper_upgrade.db.snapshot import SnapshotSkillSource
 from popper_upgrade.eval.controls import RandomSkillSource, WrongDomainSkillSource
 from popper_upgrade.eval.learning import Learning
 from popper_upgrade.eval.run_experiment import (
+    LearningFailed,
     apply_overrides,
     current_prompt_hashes,
     experiment_id_for,
@@ -58,7 +60,7 @@ def serving(monkeypatch):
 
     monkeypatch.setattr(module, "serving_for", fake)
 
-    def agents(kwargs, skills, reviewer, extractor):
+    def agents(kwargs, skills, reviewer, extractor, guided=False):
         return (object() if skills else None, object() if reviewer else None, None)
 
     monkeypatch.setattr(module, "build_agents", agents)
@@ -279,7 +281,7 @@ def ordered_sessions(monkeypatch, sessions, serving):
     monkeypatch.setattr(module, "RunSession", Ordered)
     agent_calls = []
 
-    def agents(kwargs, skills, reviewer, extractor):
+    def agents(kwargs, skills, reviewer, extractor, guided=False):
         agent_calls.append((skills, reviewer, extractor))
         return (object(), object(), object() if extractor else None)
 
@@ -337,6 +339,126 @@ def test_zero_approved_skills_still_evaluates(tmp_path, sessions, serving):
 
     assert recorder.calls == 1
     assert len([s for s in sessions if s.spec.split == "test"]) == 2 * (2 + 1) * 4
+
+
+class _Library:
+    def __init__(self, count):
+        self._count = count
+
+    def list_skills(self, approved=True):
+        return [Skill(f"gained-{i}", "a", "t", "", "d", "h") for i in range(self._count)]
+
+
+class _BlindSink:
+    def create_experiment(self, experiment):
+        return experiment["id"]
+
+    def completed_runs(self, experiment_id):
+        return set()
+
+
+def _failed_learning(tmp_path, errors, live_skills=0):
+    events = []
+    learning, recorder, learn_sink, _ = _learning(tmp_path, events)
+    learn_sink.completed_errors = errors
+    return replace(learning, source=_Library(live_skills)), recorder, learn_sink
+
+
+FAILED = "learning failed: ValidationError('1 validation error for ExtractedSkills')"
+
+
+def test_every_learn_run_failing_extraction_stops_before_freeze_and_evaluate(tmp_path, sessions, serving):
+    learning, recorder, _ = _failed_learning(tmp_path, [FAILED, FAILED, FAILED])
+    sink = FakeSink()
+
+    with pytest.raises(LearningFailed, match=r"skill extraction failed on every learn run \(learning failed: Valid"):
+        _run(tmp_path, _snapshot(tmp_path), sink, spec=_learning_spec(tmp_path), learning=learning)
+
+    assert recorder.calls == 0
+    assert [s for s in sessions if s.spec.split == "test"] == []
+    assert sink.experiments == []
+
+
+def test_failed_learn_runs_already_in_the_bundle_stop_the_resume_before_evaluating(tmp_path, sessions, serving):
+    learning, recorder, learn_sink = _failed_learning(tmp_path, [FAILED, FAILED, FAILED])
+    spec = _learning_spec(tmp_path)
+    source = _snapshot(tmp_path)
+    with pytest.raises(LearningFailed):
+        _run(tmp_path, source, FakeSink(), spec=spec, learning=learning)
+    learn_sink.completed = {run_identity(session.spec) for session in sessions if session.spec.split == "train"}
+    sessions.clear()
+
+    entered = len(serving)
+
+    with pytest.raises(LearningFailed, match="not freezing an empty library"):
+        _run(tmp_path, source, FakeSink(), spec=spec, learning=learning)
+
+    assert len(serving) == entered
+    assert sessions == []
+    assert recorder.calls == 0
+
+
+def test_the_failure_message_tells_the_operator_how_to_recover(tmp_path, sessions, serving):
+    learning, _, _ = _failed_learning(tmp_path, [FAILED, FAILED, FAILED])
+
+    with pytest.raises(LearningFailed) as raised:
+        _run(tmp_path, _snapshot(tmp_path), FakeSink(), spec=_learning_spec(tmp_path), learning=learning)
+
+    assert "start again with a fresh work directory (move bundle/ aside)" in str(raised.value)
+    assert "failed learn runs are recorded as completed and are not retried" in str(raised.value)
+
+
+def test_almost_every_learn_run_failing_blocks_the_freeze(tmp_path, sessions, serving):
+    learning, recorder, _ = _failed_learning(tmp_path, [FAILED, FAILED, FAILED, FAILED, None])
+
+    with pytest.raises(LearningFailed, match=r"on 4 of 5 learn runs"):
+        _run(tmp_path, _snapshot(tmp_path), FakeSink(), spec=_learning_spec(tmp_path), learning=learning)
+
+    assert recorder.calls == 0
+    assert [s for s in sessions if s.spec.split == "test"] == []
+
+
+def test_failures_below_the_threshold_still_freeze(tmp_path, sessions, serving):
+    learning, recorder, _ = _failed_learning(tmp_path, [FAILED, FAILED, FAILED, None, None])
+
+    _run(tmp_path, _snapshot(tmp_path), FakeSink(), spec=_learning_spec(tmp_path), learning=learning)
+
+    assert recorder.calls == 1
+
+
+def test_a_sink_that_cannot_report_learn_errors_is_an_error(tmp_path, sessions, serving):
+    learning, recorder, _ = _failed_learning(tmp_path, [])
+    learning = replace(learning, sink=_BlindSink())
+
+    with pytest.raises(ValueError, match="cannot report"):
+        _run(tmp_path, _snapshot(tmp_path), FakeSink(), spec=_learning_spec(tmp_path), learning=learning)
+
+    assert recorder.calls == 0
+
+
+def test_learn_runs_that_extracted_nothing_without_errors_still_freeze(tmp_path, sessions, serving):
+    learning, recorder, _ = _failed_learning(tmp_path, [None, None, None])
+
+    _run(tmp_path, _snapshot(tmp_path), FakeSink(), spec=_learning_spec(tmp_path), learning=learning)
+
+    assert recorder.calls == 1
+    assert len([s for s in sessions if s.spec.split == "test"]) == 2 * (2 + 1) * 4
+
+
+def test_a_mix_of_failed_and_clean_learn_runs_still_freezes(tmp_path, sessions, serving):
+    learning, recorder, _ = _failed_learning(tmp_path, [FAILED, None, FAILED])
+
+    _run(tmp_path, _snapshot(tmp_path), FakeSink(), spec=_learning_spec(tmp_path), learning=learning)
+
+    assert recorder.calls == 1
+
+
+def test_failed_learn_runs_with_skills_gained_still_freeze(tmp_path, sessions, serving):
+    learning, recorder, _ = _failed_learning(tmp_path, [FAILED, FAILED, FAILED], live_skills=1)
+
+    _run(tmp_path, _snapshot(tmp_path), FakeSink(), spec=_learning_spec(tmp_path), learning=learning)
+
+    assert recorder.calls == 1
 
 
 def test_learning_resumes_across_phases(tmp_path, sessions, serving):
@@ -691,7 +813,9 @@ def test_resume_after_the_freeze_keeps_the_frozen_library_and_experiment(tmp_pat
             self.sink.finish_run(run_id, {})
 
     monkeypatch.setattr(module, "RunSession", Persisting)
-    monkeypatch.setattr(module, "build_agents", lambda kwargs, skills, reviewer, extractor: (object(),) * 3)
+    monkeypatch.setattr(
+        module, "build_agents", lambda kwargs, skills, reviewer, extractor, guided=False: (object(),) * 3
+    )
     spec = _learning_spec(tmp_path)
 
     base, sink, learning, bundle = _bundle_learning(tmp_path)
@@ -912,7 +1036,9 @@ def test_before_stop_runs_inside_serving_and_gets_no_error_on_success(tmp_path, 
             events.append("stop")
 
     monkeypatch.setattr(module, "serving_for", fake)
-    monkeypatch.setattr(module, "build_agents", lambda kwargs, skills, reviewer, extractor: (None, None, None))
+    monkeypatch.setattr(
+        module, "build_agents", lambda kwargs, skills, reviewer, extractor, guided=False: (None, None, None)
+    )
 
     _run(tmp_path, _snapshot(tmp_path), FakeSink(), before_stop=lambda error: events.append(("before_stop", error)))
 

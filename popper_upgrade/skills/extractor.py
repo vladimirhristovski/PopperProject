@@ -1,10 +1,9 @@
 import uuid
 
 from langchain_core.prompts import ChatPromptTemplate
-from popper.utils import get_llm
 from pydantic import BaseModel, Field
 
-from popper_upgrade.llm import ensure_local_llm_api_key
+from popper_upgrade.llm import ensure_local_llm_api_key, structured_model
 from popper_upgrade.skills.schema import Skill
 
 MAX_SKILLS = 3
@@ -38,12 +37,12 @@ class ExtractedSkills(BaseModel):
 
 
 class SkillExtractor:
-    def __init__(self, llm, port=None, api_key="EMPTY"):
+    def __init__(self, llm, port=None, api_key="EMPTY", guided=False):
         ensure_local_llm_api_key(port, api_key)
-        model = get_llm(llm, port=port, api_key=api_key)
+        self.guided = guided
         self.prompt_text = EXTRACTOR_SYSTEM_PROMPT
         prompt = ChatPromptTemplate.from_messages([("system", self.prompt_text), ("human", "{input}")])
-        self._chain = prompt | model.with_structured_output(ExtractedSkills)
+        self._chain = prompt | structured_model(llm, port, api_key, ExtractedSkills, guided)
 
     def extract(self, designs, hypothesis, domain, rejected_examples, source_run_id):
         if not designs:

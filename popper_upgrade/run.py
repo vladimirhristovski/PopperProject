@@ -57,12 +57,18 @@ def session_wiring(source):
     return None, None
 
 
-def build_agents(popper_kwargs, skills_enabled, reviewer_enabled, needs_extractor):
+def uses_guided_extraction(model):
+    return model["backend"] == "vllm"
+
+
+def build_agents(popper_kwargs, skills_enabled, reviewer_enabled, needs_extractor, guided_extraction=False):
     agent_kwargs = {"port": popper_kwargs.get("server_port"), "api_key": popper_kwargs.get("api_key", "EMPTY")}
     llm = popper_kwargs["llm"]
     curator = SkillCurator(llm, **agent_kwargs) if skills_enabled else None
     reviewer = Reviewer(llm, **agent_kwargs) if reviewer_enabled else None
-    extractor = SkillExtractor(llm, **agent_kwargs) if skills_enabled and needs_extractor else None
+    extractor = (
+        SkillExtractor(llm, guided=guided_extraction, **agent_kwargs) if skills_enabled and needs_extractor else None
+    )
     return curator, reviewer, extractor
 
 
@@ -97,7 +103,9 @@ def run_hypotheses(
         "domain": DOMAIN,
     }
     needs_extractor = learn or any(h.get("split") == "train" for h in hypotheses)
-    curator, reviewer, extractor = build_agents(popper_kwargs, skills_enabled, reviewer_enabled, needs_extractor)
+    curator, reviewer, extractor = build_agents(
+        popper_kwargs, skills_enabled, reviewer_enabled, needs_extractor, uses_guided_extraction(model)
+    )
     resolver, recorder = session_wiring(source)
     run_ids = []
     for hypothesis in hypotheses:

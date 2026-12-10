@@ -23,7 +23,13 @@ from popper_upgrade.eval.spec import (
 )
 from popper_upgrade.models import ServingError, check_environment, popper_kwargs_for, serving_for
 from popper_upgrade.reviewer.reviewer import REVIEWER_SYSTEM_PROMPT
-from popper_upgrade.run import build_agents, default_data_dir, default_trajectory_dir, session_wiring
+from popper_upgrade.run import (
+    build_agents,
+    default_data_dir,
+    default_trajectory_dir,
+    session_wiring,
+    uses_guided_extraction,
+)
 from popper_upgrade.session import RunSession
 from popper_upgrade.skills.curator import CURATOR_SYSTEM_PROMPT
 from popper_upgrade.skills.extractor import EXTRACTOR_SYSTEM_PROMPT
@@ -40,6 +46,15 @@ PROMPTS = {
 
 
 class ServerExited(ServingError):
+    pass
+
+
+LEARNING_FAILED = "learning failed"
+FAILURE_NUMERATOR = 4
+FAILURE_DENOMINATOR = 5
+
+
+class LearningFailed(ValueError):
     pass
 
 
@@ -189,7 +204,7 @@ def _learn_phase(spec, learning, model_row, examples, popper_kwargs, environment
             break
         _require_alive(context)
         if agents is None:
-            agents = build_agents(popper_kwargs, True, True, True)
+            agents = build_agents(popper_kwargs, True, True, True, uses_guided_extraction(model_row))
         curator, reviewer, extractor = agents
         RunSession(
             run,
@@ -204,6 +219,29 @@ def _learn_phase(spec, learning, model_row, examples, popper_kwargs, environment
             usage=counter,
         ).run()
     return learn_id
+
+
+def _check_learning(learning, base, learn_id):
+    read_errors = getattr(learning.sink, "completed_run_errors", None)
+    if read_errors is None:
+        raise ValueError("the learning sink cannot report learn run errors, so the learn guard cannot run")
+    errors = read_errors(learn_id)
+    failures = [error for error in errors if error and error.startswith(LEARNING_FAILED)]
+    if not failures or len(failures) * FAILURE_DENOMINATOR < len(errors) * FAILURE_NUMERATOR:
+        return
+    if {skill.id for skill in learning.source.list_skills()} - {skill.id for skill in base.list_skills()}:
+        return
+    scope = "every learn run" if len(failures) == len(errors) else f"{len(failures)} of {len(errors)} learn runs"
+    raise LearningFailed(
+        f"skill extraction failed on {scope} ({failures[0]}); not freezing an empty library; "
+        "start again with a fresh work directory (move bundle/ aside) \u2014 "
+        "failed learn runs are recorded as completed and are not retried"
+    )
+
+
+def _check_finished_learning(learning, base, learn_id, learn_examples):
+    if learn_examples and len(learning.sink.completed_runs(learn_id)) >= len(learn_examples):
+        _check_learning(learning, base, learn_id)
 
 
 def _run_one(run, spec, source, sink, agents, counter, context, resolver):
@@ -355,6 +393,7 @@ def run_experiment(
         experiment_id = experiment_id_for(spec, base_id, per_task)
         _open_experiment(sink, spec, experiment_id, per_task, planned_runs=planned)
     trajectory_dir = trajectory_dir or default_trajectory_dir()
+    _check_finished_learning(learning, source, experiment_id_for(spec, base_id, per_task, "learn"), learn_examples)
     with serving_for(model_row, log_dir) as counter:
         failure = None
         try:
@@ -376,6 +415,7 @@ def run_experiment(
                 )
                 if (stop_requested is not None and stop_requested()) or (budget is not None and budget.exhausted):
                     return learn_id
+                _check_learning(learning, source, learn_id)
                 source = learning.freeze(learn_id)
                 check_snapshot_isolation(source, {example["hypothesis"] for example in examples})
                 experiment_id = experiment_id_for(spec, source.snapshot_id, per_task)

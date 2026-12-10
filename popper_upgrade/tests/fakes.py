@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import numpy as np
 import pandas as pd
 
+import popper_upgrade.llm as llm_module
 from popper_upgrade.serving.ports import ServingPorts
 from popper_upgrade.skills.curator import CRITERIA, CuratorDecision
 
@@ -107,7 +108,13 @@ class _FakePromptTemplate:
 
 def patch_chain(monkeypatch, module, output):
     chain = FakeChain(output)
-    monkeypatch.setattr(module, "get_llm", lambda llm, port=None, api_key="EMPTY": _FakeModel(chain))
+
+    def fake_llm(llm, port=None, api_key="EMPTY"):
+        return _FakeModel(chain)
+
+    if hasattr(module, "get_llm"):
+        monkeypatch.setattr(module, "get_llm", fake_llm)
+    monkeypatch.setattr(llm_module, "get_llm", fake_llm)
     monkeypatch.setattr(
         module.ChatPromptTemplate, "from_messages", staticmethod(lambda messages: _FakePromptTemplate())
     )
@@ -220,6 +227,10 @@ class FakeSink:
         self.results = []
         self.experiments = []
         self.completed = set()
+        self.completed_errors = []
+
+    def completed_run_errors(self, experiment_id):
+        return list(self.completed_errors)
 
     def create_experiment(self, experiment):
         self.experiments.append(experiment)

@@ -12,6 +12,7 @@ from popper_upgrade.tests.fakes import (
     HOSTED_MODEL,
     HYPOTHESES,
     OLLAMA_MODEL,
+    VLLM_MODEL,
     FakeEmbedder,
     FakeSink,
     patch_agent_classes,
@@ -127,7 +128,30 @@ def test_agents_use_the_run_model_and_port(session_class, agents, tmp_path):
     expected = ("llama3.1:8b", {"port": 11435, "api_key": "EMPTY"})
     assert agents["SkillCurator"] == [expected]
     assert agents["Reviewer"] == [expected]
-    assert agents["SkillExtractor"] == [expected]
+    assert agents["SkillExtractor"] == [("llama3.1:8b", {"port": 11435, "api_key": "EMPTY", "guided": False})]
+
+
+@pytest.mark.parametrize(
+    ("model", "environment", "guided"),
+    [(OLLAMA_MODEL, "laptop", False), (HOSTED_MODEL, "laptop", False), (VLLM_MODEL, "cluster", True)],
+)
+def test_extractor_is_guided_only_for_the_vllm_backend(session_class, agents, tmp_path, model, environment, guided):
+    run_module.run_hypotheses(
+        model,
+        HYPOTHESES[:1],
+        "skills",
+        object(),
+        FakeSink(),
+        environment,
+        learn=True,
+        data_dir=tmp_path,
+        trajectory_dir=tmp_path,
+        usage=UsageCounter(),
+    )
+
+    [(_, kwargs)] = agents["SkillExtractor"]
+    assert kwargs["guided"] is guided
+    assert all("guided" not in kw for _, kw in agents["SkillCurator"] + agents["Reviewer"])
 
 
 def test_unknown_arm_is_rejected(session_class, agents, tmp_path):

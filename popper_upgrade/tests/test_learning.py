@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from popper_upgrade.db.bundle import BundleSink
 from popper_upgrade.db.snapshot import SnapshotSkillSource
 from popper_upgrade.eval.learning import (
@@ -150,3 +152,35 @@ def test_db_freeze_is_taken_once_per_learning_experiment(tmp_path, monkeypatch):
 
     assert (first.snapshot_id, again.snapshot_id, other.snapshot_id) == ("snap-1", "snap-1", "snap-2")
     assert len(exports) == 2
+
+
+def test_bundle_reports_the_errors_of_completed_runs_of_one_experiment(tmp_path):
+    _, _, _, _, sink = _setup(tmp_path)
+    failed = sink.create_run({"experiment_id": "e1"})
+    sink.finish_run(failed, {"error": "learning failed: boom"})
+    clean = sink.create_run({"experiment_id": "e1"})
+    sink.finish_run(clean, {})
+    crashed = sink.create_run({"experiment_id": "e1"})
+    sink.finish_run(crashed, {"status": "error", "error": "crash"})
+    other = sink.create_run({"experiment_id": "e2"})
+    sink.finish_run(other, {"error": "learning failed: other"})
+    sink.create_run({"experiment_id": "e1"})
+
+    assert sorted(sink.completed_run_errors("e1"), key=str) == [None, "learning failed: boom"]
+
+
+def test_the_guard_reads_learn_errors_through_the_learning_sink_and_the_bundle(tmp_path):
+    from popper_upgrade.eval.run_experiment import LearningFailed, _check_learning
+
+    path, bundle, embedder, library, sink = _setup(tmp_path)
+    learning = bundle_learning(path, bundle, embedder, library, sink)
+    base = SnapshotSkillSource(path, embedder)
+    for _ in range(3):
+        run_id = learning.sink.create_run({"experiment_id": "learn-1"})
+        learning.sink.finish_run(run_id, {"error": "learning failed: boom"})
+
+    with pytest.raises(LearningFailed, match="boom"):
+        _check_learning(learning, base, "learn-1")
+
+    _learn(sink, _skill("c1", "compare groups"), "approve")
+    _check_learning(learning, base, "learn-1")
