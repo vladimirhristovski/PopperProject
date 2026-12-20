@@ -91,7 +91,7 @@ def open_library(snapshot_path, bundle_dir, embedder):
     return library
 
 
-def freeze_bundle(snapshot_path, bundle_dir, embedder):
+def freeze_bundle(snapshot_path, bundle_dir, embedder, key=None):
     bundle_dir = Path(bundle_dir)
     payload = json.loads(Path(snapshot_path).read_text(encoding="utf-8"))
     candidates, _ = decided_candidates(bundle_dir)
@@ -102,7 +102,7 @@ def freeze_bundle(snapshot_path, bundle_dir, embedder):
         payload["decisions"].append(_decision_entry(decision))
     base_id = payload["snapshot_id"]
     new_ids = sorted(candidate["id"] for candidate, _ in approved)
-    payload["snapshot_id"] = str(uuid.uuid5(FREEZE_NAMESPACE, ":".join([base_id, *new_ids])))
+    payload["snapshot_id"] = str(uuid.uuid5(FREEZE_NAMESPACE, ":".join([base_id, *([key] if key else []), *new_ids])))
     payload["created_at"] = datetime.now(timezone.utc).isoformat()
     path = bundle_dir / FROZEN_SNAPSHOT
     path.write_text(json.dumps(payload, default=str), encoding="utf-8")
@@ -128,7 +128,7 @@ def bundle_learning(snapshot_path, bundle_dir, embedder, library, sink):
         existing = Path(bundle_dir) / FROZEN_SNAPSHOT
         if existing.exists():
             return SnapshotSkillSource(existing, embedder)
-        return freeze_bundle(snapshot_path, bundle_dir, embedder)
+        return freeze_bundle(snapshot_path, bundle_dir, embedder, key)
 
     return Learning(source=library, sink=LearningSink(sink, library), freeze=freeze)
 

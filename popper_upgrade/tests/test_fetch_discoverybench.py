@@ -58,8 +58,16 @@ def test_main_downloads_verifies_extracts_and_removes_the_archive(tmp_path):
     _archive(source, MEMBERS)
     data = source.read_bytes()
     args = [
-        "--md5", hashlib.md5(data).hexdigest(), "--size", str(len(data)),
-        "--archive", str(tmp_path / "dl.tar.gz"), "--dest", str(tmp_path / "out"), "--url", source.as_uri(),
+        "--md5",
+        hashlib.md5(data).hexdigest(),
+        "--size",
+        str(len(data)),
+        "--archive",
+        str(tmp_path / "dl.tar.gz"),
+        "--dest",
+        str(tmp_path / "out"),
+        "--url",
+        source.as_uri(),
     ]
 
     assert fetch.main(args) == 0

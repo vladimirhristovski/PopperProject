@@ -37,12 +37,12 @@ def _approved_skill(ctx, db, applicability):
 def test_preview_returns_decisions_and_context(curation_ctx, db, plain_user):
     ctx, curator = curation_ctx
     skill_id = _approved_skill(ctx, db, "compare group means")
-    result = handlers.preview_curation(ctx, plain_user, "claude-sonnet-4-5", ["H one", "H two"], ["winobias"])
+    result = handlers.preview_curation(ctx, plain_user, "claude-sonnet-4-5", ["H one", "H two"], ["winobias_answers"])
     assert [d["skill_id"] for d in result["decisions"]] == [skill_id]
     assert result["decisions"][0]["approved"] is True
     _, context, _ = curator.run_calls[0]
     assert context.hypotheses == ["H one", "H two"]
-    assert [(d.name, d.n_rows) for d in context.datasets] == [("winobias", 1584)]
+    assert [(d.name, d.n_rows) for d in context.datasets] == [("winobias_answers", 7920)]
 
 
 def test_preview_rejects_cluster_model_and_empty_hypotheses(curation_ctx, db, plain_user):

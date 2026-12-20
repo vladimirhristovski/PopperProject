@@ -52,6 +52,7 @@ orjson==3.13.0
 ormsgpack==1.12.2
 packaging==24.2
 pandas==2.3.3
+patsy==1.0.3
 pillow==12.3.0
 popper-agent @ git+https://github.com/snap-stanford/POPPER.git@59611864e09dd15d7528e240ad87c7ddbb4a701c
 propcache==0.5.4
@@ -72,6 +73,7 @@ sentence-transformers==3.3.1
 six==1.17.0
 sniffio==1.3.1
 sqlalchemy==2.0.35
+statsmodels==0.14.6
 sympy==1.13.1
 tenacity==9.2.1
 threadpoolctl==3.7.0

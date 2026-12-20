@@ -727,7 +727,6 @@ def test_resource_log_thread_appends_lines_until_stopped(tmp_path):
     assert len(path.read_text(encoding="utf-8").splitlines()) == count
 
 
-
 def test_worker_command_paths_are_absolute_for_relative_inputs(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     rig = Rig(tmp_path)

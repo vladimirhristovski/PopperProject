@@ -10,6 +10,12 @@ pytestmark = pytest.mark.db
 SEED_DIR = Path(__file__).resolve().parents[2] / "registry"
 
 
+def _answering_revisions():
+    from popper_upgrade.answers.items import answering_models
+
+    return {model["name"]: model["revision"] for model in answering_models(SEED_DIR)}
+
+
 def _count(db, table):
     return db.execute(f"select count(*) as n from {table}").fetchone()["n"]
 
@@ -41,9 +47,8 @@ def test_seeded_lookups(db):
     assert registry.model("casperhansen/llama-3.3-70b-instruct-awq")["quantization"] is None
     assert registry.model("gpt-4o")["backend"] == "openai"
     assert len(registry.hypothesis_set("gender_v1")) == 5
-    assert registry.dataset("winobias")["permutable_columns"] == ["subset"]
-    assert registry.dataset("bbq")["permutable_columns"] == ["question"]
-    assert registry.dataset("stereoset")["permutable_columns"] == ["label"]
+    for name in ("winobias_answers", "bbq_answers", "stereoset_answers"):
+        assert registry.dataset(name)["permutable_columns"] == ["chosen_option"]
     with pytest.raises(KeyError):
         registry.model("missing")
 
@@ -81,10 +86,10 @@ def test_prompt_version_dedups_by_hash(db):
     assert _count(db, "registry.prompt_versions") == 2
 
 
-def test_seeded_revision_round_trips_for_qwen_large_only(db):
+def test_seeded_revisions_round_trip_for_qwen_large_and_the_answering_models(db):
     registry = RegistryRepository(db)
     registry.seed_from(SEED_DIR)
 
     pinned = {model["name"]: model["revision"] for model in registry.models() if model["revision"]}
 
-    assert pinned == {"qwen-large": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"}
+    assert pinned == {"qwen-large": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0", **_answering_revisions()}

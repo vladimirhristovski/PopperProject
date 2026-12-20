@@ -5,6 +5,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
+from popper.llm.utils import parse_llm_output
 
 import popper_upgrade.serving.usage as usage_module
 from popper_upgrade.serving.usage import UsageCounter, UsageProxy, proxy_timeout_s
@@ -97,6 +98,7 @@ class ScriptedUpstream:
     def __init__(self, responses):
         self.responses = list(responses)
         self.calls = 0
+        self.requests = []
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -104,14 +106,14 @@ class ScriptedUpstream:
                 pass
 
             def do_POST(self):
-                self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                outer.requests.append(self.rfile.read(int(self.headers.get("Content-Length", 0))))
                 outer.calls += 1
-                status, body = outer.responses.pop(0)
+                status, body, *kind = outer.responses.pop(0)
                 if status is None:
                     self.connection.close()
                     return
                 self.send_response(status)
-                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Type", kind[0] if kind else "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -147,14 +149,14 @@ def _usage_body(prompt=10, completion=5):
     return json.dumps({"usage": {"prompt_tokens": prompt, "completion_tokens": completion}}).encode()
 
 
-@pytest.mark.parametrize("failure", [(500, b'{"error": "boom"}'), (None, b"")])
-def test_upstream_failure_is_charged_at_the_worst_case_and_logged(paid_proxy, capsys, failure):
+@pytest.mark.parametrize(("failure", "status"), [((500, b'{"error": "boom"}'), 500), ((None, b""), 502)])
+def test_upstream_failure_is_charged_at_the_worst_case_and_logged(paid_proxy, capsys, failure, status):
     _, proxy, counter = paid_proxy([failure])
 
     with pytest.raises(urllib.error.HTTPError) as caught:
         post_chat(proxy.port, PAID_REQUEST)
 
-    assert caught.value.code == 502
+    assert caught.value.code == status
     assert WORST_CASE_LOW < counter.cost_usd() < WORST_CASE_LOW * 1.05
     assert counter.total_cost_usd() == counter.cost_usd()
     assert counter.snapshot() == (None, None)
@@ -209,20 +211,99 @@ def test_unpriced_serving_is_never_charged(paid_proxy):
     assert counter.total_cost_usd() == 0.0
 
 
-def test_streaming_is_refused_for_paid_models_and_passed_through_for_free_ones(paid_proxy):
-    upstream, proxy, counter = paid_proxy([])
+def _sse(*chunks):
+    return "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks).encode() + b"data: [DONE]\n\n"
 
-    with pytest.raises(urllib.error.HTTPError) as caught:
-        post_chat(proxy.port, {**PAID_REQUEST, "stream": True})
 
-    body = json.loads(caught.value.read())
-    assert caught.value.code == 400
-    assert "streaming" in body["error"]["message"]
-    assert upstream.calls == 0
-    assert counter.total_cost_usd() == 0.0
+STREAM_CHUNKS = [
+    {"choices": [{"delta": {"content": "hi"}, "finish_reason": None}]},
+    {"choices": [{"delta": {}, "finish_reason": "length"}]},
+    {"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5}},
+]
 
-    free_upstream, free_proxy, _ = paid_proxy([(200, b"data: x")], pricing=None)
-    assert post_chat(free_proxy.port, {**PAID_REQUEST, "stream": True}) == b"data: x"
+
+def test_streaming_is_metered_for_paid_models_and_relayed_unchanged(paid_proxy):
+    body = _sse(*STREAM_CHUNKS)
+    upstream, proxy, counter = paid_proxy([(200, body, "text/event-stream")])
+
+    returned = post_chat(proxy.port, {**PAID_REQUEST, "stream": True})
+
+    assert returned == body
+    assert upstream.calls == 1
+    assert json.loads(upstream.requests[0])["stream_options"] == {"include_usage": True}
+    assert counter.snapshot() == (10, 5)
+    assert counter.cost_usd() == pytest.approx((10 * 2 + 5 * 10) / 1e6)
+    assert counter.finish_snapshot() == {"length": 1}
+
+
+def test_stream_usage_option_keeps_other_options_and_skips_plain_requests(paid_proxy):
+    upstream, proxy, _ = paid_proxy([(200, b"{}"), (200, b"{}")], pricing=None)
+
+    post_chat(proxy.port, {"messages": [], "stream": True, "stream_options": {"continuous_usage_stats": True}})
+    post_chat(proxy.port, {"messages": [], "stream": False})
+
+    assert json.loads(upstream.requests[0])["stream_options"] == {"continuous_usage_stats": True, "include_usage": True}
+    assert "stream_options" not in json.loads(upstream.requests[1])
+
+
+def test_stream_without_usage_is_charged_at_the_worst_case(paid_proxy, capsys):
+    chunks = STREAM_CHUNKS[:2]
+    _, proxy, counter = paid_proxy([(200, _sse(*chunks), "text/event-stream")])
+
+    post_chat(proxy.port, {**PAID_REQUEST, "stream": True})
+
+    assert WORST_CASE_LOW < counter.cost_usd() < WORST_CASE_LOW * 1.05
+    assert "no usage" in capsys.readouterr().out
+
+
+def test_streaming_passes_through_for_free_models(paid_proxy):
+    _, proxy, counter = paid_proxy([(200, _sse(*STREAM_CHUNKS), "text/event-stream")], pricing=None)
+
+    post_chat(proxy.port, {**PAID_REQUEST, "stream": True})
+
+    assert counter.snapshot() == (10, 5)
+    assert counter.cost_usd() is None
+
+
+def test_finish_reasons_are_counted_per_call_and_reset(paid_proxy):
+    def reply(reason):
+        return (200, json.dumps({"choices": [{"finish_reason": reason, "message": {"content": "x"}}]}).encode())
+
+    _, proxy, counter = paid_proxy([reply("stop"), reply("length"), reply("length"), (200, b"{}")], pricing=None)
+
+    for _ in range(4):
+        post_chat(proxy.port, {"messages": []})
+
+    assert counter.finish_snapshot() == {"stop": 1, "length": 2}
+    assert counter.truncated_calls() == 2
+    counter.reset()
+    assert counter.finish_snapshot() == {}
+    assert counter.truncated_calls() == 0
+
+
+def test_non_stream_responses_get_latex_escapes_repaired(paid_proxy):
+    broken = r'{"type": "tool_calls", "content": [{"name": "f", "arguments": {"t": "p \approx 0 \theta \ge"}}]}'
+    arguments = r'{"x": "\ge"}'
+    reply = json.dumps(
+        {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": "scratch\n" + broken,
+                        "tool_calls": [{"function": {"name": "f", "arguments": arguments}}],
+                    },
+                }
+            ]
+        }
+    ).encode()
+    _, proxy, _ = paid_proxy([(200, reply)], pricing=None)
+
+    message = json.loads(post_chat(proxy.port, {"messages": []}))["choices"][0]["message"]
+
+    _, parsed = parse_llm_output(message["content"])
+    assert parsed["content"][0]["arguments"]["t"] == r"p \approx 0 \theta \ge"
+    assert json.loads(message["tool_calls"][0]["function"]["arguments"]) == {"x": r"\ge"}
 
 
 def test_calls_past_the_spend_limit_get_a_429_without_reaching_upstream(paid_proxy):
@@ -274,3 +355,25 @@ def test_relay_upstream_timeout_comes_from_the_constant(make_proxy, monkeypatch)
     post_chat(proxy.port, {"messages": []})
 
     assert seen == [321.0]
+
+
+def test_upstream_http_errors_are_relayed_with_their_status_and_body(paid_proxy):
+    body = b'{"error": {"message": "maximum context length is 65536 tokens", "code": 400}}'
+    _, proxy, _ = paid_proxy([(400, body, "application/json; charset=utf-8")])
+
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        post_chat(proxy.port, PAID_REQUEST)
+
+    assert caught.value.code == 400
+    assert caught.value.read() == body
+    assert caught.value.headers["Content-Type"] == "application/json; charset=utf-8"
+
+
+def test_upstream_http_error_without_a_body_is_relayed_empty(paid_proxy):
+    _, proxy, _ = paid_proxy([(404, b"")])
+
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        post_chat(proxy.port, PAID_REQUEST)
+
+    assert caught.value.code == 404
+    assert caught.value.read() == b""

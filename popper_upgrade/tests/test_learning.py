@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -184,3 +185,118 @@ def test_the_guard_reads_learn_errors_through_the_learning_sink_and_the_bundle(t
 
     _learn(sink, _skill("c1", "compare groups"), "approve")
     _check_learning(learning, base, "learn-1")
+
+
+def test_bundle_summarises_candidates_and_design_reviews_of_the_completed_runs_of_one_experiment(tmp_path):
+    _, _, _, _, sink = _setup(tmp_path)
+    first = sink.create_run({"experiment_id": "e1"})
+    sink.add_design_reviews(
+        first,
+        [
+            {"round": 1, "attempt": 1, "proposal": "p", "approved": False, "reason": "r"},
+            {"round": 1, "attempt": 2, "proposal": "q", "approved": True, "reason": "r"},
+        ],
+    )
+    sink.add_candidate_skill(replace(_skill("c1", "compare groups"), source_run_id=first))
+    sink.finish_run(first, {})
+    second = sink.create_run({"experiment_id": "e1"})
+    sink.add_design_reviews(second, [{"round": 1, "attempt": 1, "proposal": "p", "approved": True, "reason": "r"}])
+    sink.finish_run(second, {})
+    other = sink.create_run({"experiment_id": "e2"})
+    sink.add_design_reviews(other, [{"round": 1, "attempt": 1, "proposal": "p", "approved": False, "reason": "r"}])
+    sink.add_candidate_skill(replace(_skill("c2", "regress on covariates"), source_run_id=other))
+    sink.finish_run(other, {})
+    running = sink.create_run({"experiment_id": "e1"})
+    sink.add_design_reviews(running, [{"round": 1, "attempt": 1, "proposal": "p", "approved": False, "reason": "r"}])
+
+    summary = sink.learn_summary("e1")
+
+    assert summary["candidates"] == 1
+    assert sorted((row["attempt"], row["approved"]) for row in summary["reviews"]) == [(1, False), (1, True), (2, True)]
+    assert sink.learn_summary("missing") == {
+        "candidates": 0,
+        "reviews": [],
+        "reviewer_errors": 0,
+        "unreviewed": 0,
+        "curator_errors": 0,
+    }
+
+
+def test_bundle_summary_sums_reviewer_and_curator_errors_of_completed_runs_of_one_experiment(tmp_path):
+    _, _, _, _, sink = _setup(tmp_path)
+    for experiment, result in (
+        ("e1", {"reviewer_errors": 3, "reviewer_unreviewed": 1, "curator_errors": 2}),
+        ("e1", {"reviewer_errors": 6, "reviewer_unreviewed": 2}),
+        ("e1", {}),
+        ("e2", {"reviewer_errors": 9, "reviewer_unreviewed": 3, "curator_errors": 4}),
+    ):
+        sink.finish_run(sink.create_run({"experiment_id": experiment}), result)
+    sink.create_run({"experiment_id": "e1", "reviewer_errors": 30})
+
+    summary = sink.learn_summary("e1")
+
+    assert (summary["reviewer_errors"], summary["unreviewed"], summary["curator_errors"]) == (9, 3, 2)
+
+
+def _config(hypothesis, **extra):
+    return {"experiment_id": "e1", "model_name": "m", "arm": "a", "hypothesis": hypothesis, **extra}
+
+
+def test_bundle_lists_the_learn_runs_that_only_errored(tmp_path):
+    _, _, _, _, sink = _setup(tmp_path)
+    sink.finish_run(sink.create_run(_config("h1")), {"status": "error", "error": "first"})
+    sink.finish_run(sink.create_run(_config("h1")), {})
+    sink.finish_run(sink.create_run(_config("h2")), {"status": "error", "error": "old"})
+    sink.finish_run(sink.create_run(_config("h2")), {"status": "error", "error": "newest"})
+    sink.finish_run(sink.create_run({**_config("h3"), "experiment_id": "e2"}), {"status": "error", "error": "other"})
+    sink.create_run(_config("h4"))
+
+    assert sink.failed_runs("e1") == {("m", "a", None, "h2", None, False): "newest"}
+    assert sink.failed_runs("missing") == {}
+
+
+def test_the_learning_sink_forwards_the_summary_to_the_bundle(tmp_path):
+    path, bundle, embedder, library, sink = _setup(tmp_path)
+    learning = bundle_learning(path, bundle, embedder, library, sink)
+    run_id = learning.sink.create_run({"experiment_id": "learn-1"})
+    review = {"round": 1, "attempt": 1, "proposal": "p", "approved": True, "reason": "r"}
+    learning.sink.add_design_reviews(run_id, [review])
+    learning.sink.finish_run(run_id, {})
+
+    assert learning.sink.learn_summary("learn-1") == {
+        "candidates": 0,
+        "reviews": [{"attempt": 1, "approved": True}],
+        "reviewer_errors": 0,
+        "unreviewed": 0,
+        "curator_errors": 0,
+    }
+
+
+def test_empty_freezes_of_different_rounds_get_different_snapshot_ids(tmp_path):
+    path, bundle, embedder, _, _ = _setup(tmp_path)
+    bundle.mkdir(exist_ok=True)
+
+    first = freeze_bundle(path, bundle, embedder, key="round-1")
+    second = freeze_bundle(path, bundle, embedder, key="round-2")
+
+    assert first.snapshot_id != second.snapshot_id
+    assert first.snapshot_id != "snap-1"
+
+
+def test_freeze_with_the_same_key_is_deterministic(tmp_path):
+    path, bundle, embedder, _, sink = _setup(tmp_path)
+    _learn(sink, _skill("c1", "compare groups"), "approve")
+
+    first = freeze_bundle(path, bundle, embedder, key="round-1")
+    second = freeze_bundle(path, bundle, embedder, key="round-1")
+
+    assert first.snapshot_id == second.snapshot_id
+
+
+def test_bundle_learning_freeze_key_reaches_the_snapshot_id(tmp_path):
+    path, bundle, embedder, library, sink = _setup(tmp_path)
+    bundle.mkdir(exist_ok=True)
+
+    keyed = bundle_learning(path, bundle, embedder, library, sink).freeze("learn-7")
+
+    assert keyed.snapshot_id == freeze_bundle(path, bundle, embedder, key="learn-7").snapshot_id

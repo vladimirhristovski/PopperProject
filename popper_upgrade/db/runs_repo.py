@@ -1,7 +1,15 @@
 import json
 import uuid
 
-from popper_upgrade.db.rows import RUN_COLUMNS, TABLES, apply_entry_decision, check_columns, insert_row, run_key
+from popper_upgrade.db.rows import (
+    RUN_COLUMNS,
+    TABLES,
+    apply_entry_decision,
+    check_columns,
+    failed_run_errors,
+    insert_row,
+    run_key,
+)
 
 
 def _clean(row):
@@ -30,6 +38,49 @@ class RunRepository:
             "select error from runs.runs where experiment_id = %s and status = 'completed'", (experiment_id,)
         ).fetchall()
         return [row["error"] for row in rows]
+
+    def failed_runs(self, experiment_id):
+        rows = self._conn.execute(
+            "select status, error, model_name, arm, task, hypothesis, replicate, permuted from runs.runs "
+            "where experiment_id = %s and status in ('completed', 'error') order by created_at, id",
+            (experiment_id,),
+        ).fetchall()
+        return failed_run_errors(rows)
+
+    def learn_summary(self, experiment_id):
+        reviews = self._conn.execute(
+            "select r.attempt, r.approved from runs.design_reviews r join runs.runs u on u.id = r.run_id "
+            "where u.experiment_id = %s and u.status = 'completed'",
+            (experiment_id,),
+        ).fetchall()
+        candidates = self._conn.execute(
+            "select count(*) as n from skills.skills s join runs.runs u on u.id = s.source_run_id "
+            "where u.experiment_id = %s and u.status = 'completed'",
+            (experiment_id,),
+        ).fetchone()
+        totals = self._conn.execute(
+            "select coalesce(sum(reviewer_errors), 0) as reviewer_errors, "
+            "coalesce(sum(reviewer_unreviewed), 0) as unreviewed, coalesce(sum(curator_errors), 0) as curator_errors "
+            "from runs.runs where experiment_id = %s and status = 'completed'",
+            (experiment_id,),
+        ).fetchone()
+        return {
+            "candidates": candidates["n"],
+            "reviews": [{"attempt": row["attempt"], "approved": row["approved"]} for row in reviews],
+            "reviewer_errors": int(totals["reviewer_errors"]),
+            "unreviewed": int(totals["unreviewed"]),
+            "curator_errors": int(totals["curator_errors"]),
+        }
+
+    def curation_decisions(self, experiment_id, hypothesis):
+        rows = self._conn.execute(
+            "select d.skill_id::text as skill_id, d.verdict, d.reason from skills.skill_decisions d "
+            "join runs.runs r on r.id = d.run_id "
+            "where d.trigger = 'pre_run' and d.decider = 'curator' and r.experiment_id = %s and r.hypothesis = %s "
+            "order by d.created_at, d.id",
+            (experiment_id, hypothesis),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def model_costs(self, model_name):
         rows = self._conn.execute(

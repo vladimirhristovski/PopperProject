@@ -16,6 +16,9 @@ MAX_DETAIL = 500
 PROXY_MARK = "[proxy]"
 MESSAGE = re.compile(r"maximum context length|\bERROR\b|\b\w*(?:Error|Exception)\b|out of memory", re.IGNORECASE)
 STATUS = re.compile(r'" (?:4|5)\d\d\b')
+STOCK_STREAM_NOISE = re.compile(
+    r"\[proxy\] failed to post-process response: Expecting value: line 1 column 1 \(char 0\)"
+)
 SERVER_FAILURE = re.compile(r"Error code: 5\d\d|\b50[0-4]\b")
 
 
@@ -147,7 +150,7 @@ class _Tee:
         written = self._stream.write(text)
         with self._lock:
             *lines, self._pending = (self._pending + text).split("\n")
-            kept = [line for line in lines if PROXY_MARK in line]
+            kept = [line for line in lines if PROXY_MARK in line and not STOCK_STREAM_NOISE.search(line)]
             if kept:
                 stamp = datetime.now(timezone.utc).isoformat()
                 self._handle.write("".join(f"{stamp} {line}\n" for line in kept))

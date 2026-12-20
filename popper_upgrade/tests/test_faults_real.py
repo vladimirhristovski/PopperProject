@@ -15,7 +15,7 @@ import pytest
 from cluster import store
 
 ROOT = Path(__file__).resolve().parents[2]
-CSVS = ("winobias.csv", "bbq.csv", "stereoset.csv")
+ITEM_FILES = ("items/winobias.jsonl", "items/bbq.jsonl", "items/stereoset.jsonl")
 EMBEDDER_CACHE = "models--sentence-transformers--all-MiniLM-L6-v2"
 DEFAULT_PORTS = (8000, 8001, 8002)
 FAKE_TOKEN = "hf_FAKE0123456789abcdefghijklmnopqrstu"
@@ -32,7 +32,7 @@ def _hf_home():
 def _missing():
     if sys.platform == "win32":
         return "real worker processes need a POSIX system"
-    absent = [name for name in CSVS if not (ROOT / "data" / name).is_file()]
+    absent = [name for name in ITEM_FILES if not (ROOT / "data" / name).is_file()]
     if absent:
         return f"the data files are not present: {', '.join(absent)}"
     for module in ("popper", "sentence_transformers"):

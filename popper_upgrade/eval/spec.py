@@ -140,17 +140,35 @@ def planned_counts(spec, examples):
     return dict.fromkeys(spec.arms, sum(_replicates(spec, example) for example in examples))
 
 
+SEED_STRIDE = 1000
+
+
+def permutation_seed(base_seed, position):
+    if position >= SEED_STRIDE:
+        raise ValueError(f"at most {SEED_STRIDE - 1} permuted hypotheses are supported")
+    return base_seed * SEED_STRIDE + position
+
+
+def permutation_positions(examples):
+    positions = {}
+    for index, example in enumerate(example for example in examples if example["permuted"]):
+        positions[id(example)] = index
+    return positions
+
+
 def expand(spec, model, examples, popper_kwargs, environment, experiment_id=None, snapshot_id=None):
     configure = configure_kwargs(spec)
     ordered = schedule_order(spec, examples)
+    positions = permutation_positions(examples)
     rounds = max((_replicates(spec, example) for example in ordered), default=0)
     runs = []
     for replicate in range(rounds):
-        seed = spec.permutation_seeds[replicate]
+        base_seed = spec.permutation_seeds[replicate]
         for example in ordered:
             if replicate >= _replicates(spec, example):
                 continue
             permuted = example["permuted"]
+            seed = permutation_seed(base_seed, positions[id(example)]) if permuted else None
             for arm in spec.arms:
                 skills_enabled, reviewer_enabled = flags_for_arm(arm)
                 runs.append(
@@ -168,13 +186,14 @@ def expand(spec, model, examples, popper_kwargs, environment, experiment_id=None
                         environment=environment,
                         experiment_id=experiment_id,
                         permuted=permuted,
-                        permute_seed=seed if permuted else None,
+                        permute_seed=seed,
                         library_snapshot_id=snapshot_id,
-                        data_loader_factory=example["factory"](seed if permuted else None),
+                        data_loader_factory=example["factory"](seed),
                         answer=example["answer"],
                         task=example["task"],
                         replicate=replicate,
                         datasets=list(example.get("datasets", [])),
+                        data_sha256=example.get("data_sha256"),
                     )
                 )
     return runs
@@ -207,6 +226,7 @@ def expand_learning(spec, model, examples, popper_kwargs, environment, experimen
             task=example["task"],
             replicate=0,
             datasets=list(example.get("datasets", [])),
+            data_sha256=example.get("data_sha256"),
         )
         for example in examples
         if not example["permuted"]

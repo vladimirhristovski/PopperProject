@@ -92,7 +92,13 @@ def test_curator_rejection_does_not_change_library_flag(db, repos, tmp_path):
     skills, runs, registry = repos
     skill_id = _library_skill(skills, HYPOTHESIS)
     session = RunSession(
-        _spec(), skills, runs, FakeCurator(rejected={skill_id}), None, None, tmp_path,
+        _spec(),
+        skills,
+        runs,
+        FakeCurator(rejected={skill_id}),
+        None,
+        None,
+        tmp_path,
         prompt_version_resolver=registry.prompt_version,
     )
 
@@ -107,8 +113,15 @@ def test_learned_candidate_is_approved_at_entry_and_usage_recorded(db, repos, tm
     skill_id = _library_skill(skills, HYPOTHESIS)
     extractor = FakeExtractor([_skill("a brand new general strategy")])
     session = RunSession(
-        _spec(), skills, runs, FakeCurator(), None, extractor, tmp_path,
-        prompt_version_resolver=registry.prompt_version, usage_recorder=skills.record_usage,
+        _spec(),
+        skills,
+        runs,
+        FakeCurator(),
+        None,
+        extractor,
+        tmp_path,
+        prompt_version_resolver=registry.prompt_version,
+        usage_recorder=skills.record_usage,
     )
 
     run_id = session.run()
@@ -127,7 +140,13 @@ def test_rejected_candidate_stays_in_library_as_rejected(db, repos, tmp_path):
     skills, runs, registry = repos
     extractor = FakeExtractor([_skill("another general strategy")])
     session = RunSession(
-        _spec(), skills, runs, FakeCurator(candidate_approved=False), None, extractor, tmp_path,
+        _spec(),
+        skills,
+        runs,
+        FakeCurator(candidate_approved=False),
+        None,
+        extractor,
+        tmp_path,
         prompt_version_resolver=registry.prompt_version,
     )
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from popper_upgrade.runner import PopperRunner
 from popper_upgrade.serving.logs import is_server_failure
 from popper_upgrade.skills.context import RunContext, describe_datasets
-from popper_upgrade.skills.curation import PRECEDENT_COUNT, apply_overrides, curate_before_run
+from popper_upgrade.skills.curation import PRECEDENT_COUNT, apply_overrides, cached_decisions, curate_before_run
 
 PINS_FILE = Path(__file__).parent / "requirements.txt"
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -42,6 +42,7 @@ class RunSpec:
     task: str | None = None
     replicate: int | None = None
     datasets: list | None = None
+    data_sha256: str | None = None
 
 
 def git_sha():
@@ -99,6 +100,7 @@ class RunSession:
         self._raise_on_error = raise_on_error
         self._usage = usage
         self._on_start = on_start
+        self._curator_errors = 0
         self.runner = None
 
     def _config(self):
@@ -113,6 +115,7 @@ class RunSession:
             "hypothesis_id": spec.hypothesis_id,
             "hypothesis": spec.hypothesis,
             "arm": spec.arm,
+            "split": spec.split,
             "skills_enabled": spec.skills_enabled,
             "reviewer_enabled": spec.reviewer_enabled,
             "human_review": spec.human_review,
@@ -130,6 +133,7 @@ class RunSession:
             "permuted": spec.permuted,
             "permute_seed": spec.permute_seed,
             "library_snapshot_id": spec.library_snapshot_id,
+            "data_sha256": spec.data_sha256,
             "answer": spec.answer,
             "task": spec.task,
             "replicate": spec.replicate,
@@ -160,9 +164,17 @@ class RunSession:
             return {}
         tokens_in, tokens_out = self._usage.snapshot()
         cost = self._usage.cost_usd() if hasattr(self._usage, "cost_usd") else None
+        finishes = self._usage.finish_snapshot() if hasattr(self._usage, "finish_snapshot") else None
+        truncated = self._usage.truncated_calls() if hasattr(self._usage, "truncated_calls") else None
         return {
             key: value
-            for key, value in (("tokens_in", tokens_in), ("tokens_out", tokens_out), ("cost_usd", cost))
+            for key, value in (
+                ("tokens_in", tokens_in),
+                ("tokens_out", tokens_out),
+                ("cost_usd", cost),
+                ("finish_reasons", finishes),
+                ("n_length", truncated),
+            )
             if value is not None
         }
 
@@ -177,11 +189,17 @@ class RunSession:
         context = RunContext(
             [spec.hypothesis], spec.popper_kwargs.get("domain", ""), describe_datasets(runner.data_tables())
         )
-        result = curate_before_run(self._source, self._curator, context)
+        result = curate_before_run(self._source, self._curator, context, cached=self._cached_curation())
         if spec.human_review and self._overrides_provider is not None:
             result = apply_overrides(result, self._overrides_provider(result))
         self._record_curation(run_id, result)
         runner.allowed_skill_ids = set(result.approved_ids)
+
+    def _cached_curation(self):
+        lookup = getattr(self._sink, "curation_decisions", None)
+        if lookup is None or self._spec.experiment_id is None:
+            return None
+        return cached_decisions(lookup(self._spec.experiment_id, self._spec.hypothesis))
 
     def _record_curation(self, run_id, result):
         prompt_version_id = self._prompt_version("curator", self._curator.prompt_text)
@@ -190,6 +208,8 @@ class RunSession:
         for decision in result.decisions:
             role = "curator_approved" if decision.approved else "curator_rejected"
             rows.append({"skill_id": decision.skill_id, "role": role, "round": None, "similarity": None})
+            if decision.skill_id in result.cached_ids:
+                continue
             decisions.append(
                 {
                     "skill_id": decision.skill_id,
@@ -235,7 +255,12 @@ class RunSession:
                 ],
             )
         if runner.review_gate is not None and runner.review_gate.reviews:
-            self._sink.add_design_reviews(run_id, runner.review_gate.reviews)
+            version = getattr(self._reviewer, "prompt_text", None)
+            prompt_version_id = self._prompt_version("reviewer", version) if version else None
+            reviews = runner.review_gate.reviews
+            if prompt_version_id is not None:
+                reviews = [{**review, "prompt_version_id": prompt_version_id} for review in reviews]
+            self._sink.add_design_reviews(run_id, reviews)
 
     def _may_learn(self):
         spec = self._spec
@@ -265,6 +290,7 @@ class RunSession:
                     candidate, self._source.list_skills(True), self._precedents(candidate.applicability, candidate.id)
                 )
             except Exception:
+                self._curator_errors += 1
                 continue
             self._sink.add_skill_decision(
                 {
@@ -342,11 +368,14 @@ class RunSession:
         if runner.review_gate is not None:
             result["reviewer_rejections"] = len(runner.review_gate.rejected)
             result["reviewer_overrides"] = runner.review_gate.overrides
+            result["reviewer_errors"] = runner.review_gate.review_errors
+            result["reviewer_unreviewed"] = runner.review_gate.unreviewed
         if self._may_learn():
             try:
                 self._learn(run_id, runner, traj)
             except Exception as e:
                 result["error"] = f"learning failed: {e!r}"
+            result["curator_errors"] = self._curator_errors
         result["wall_time_s"] = time.monotonic() - started
         result.update(self._tokens())
         self._sink.finish_run(run_id, result)

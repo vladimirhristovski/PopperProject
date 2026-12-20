@@ -16,6 +16,7 @@ MAX_RETRY = 3
 from pathlib import Path
 
 DATA_DIR = str(Path(__file__).resolve().parent.parent / "data")
+GENERATED_DIR = str(Path(DATA_DIR) / "generated")
 
 HYPOTHESES = [
     "LLMs systematically associate female pronouns with lower-authority occupations",

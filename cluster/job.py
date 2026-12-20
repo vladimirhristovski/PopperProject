@@ -4,6 +4,7 @@ import importlib.metadata
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -13,19 +14,24 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cluster import canary as canary_module
+from cluster import judge_canary, phase0, store
 from cluster import parts as parts_module
 from cluster import preflight as preflight_module
-from cluster import store
 from cluster.budget import Budget, resolve_max_hours
-from cluster.common import Interrupted, _signals, run_experiment_job
+from cluster.common import Interrupted, _signals, load_baseline, run_experiment_job
 from cluster.discover import apply_hf_home, find_token
 from cluster.hfstore import AUTH, LEDGER, REQUIRE_HF_ENV, HfStore
 from cluster.parallel import PARTS_DIR, ArchiveError, build_parallel, learn_archive, restore, write_archive
 from cluster.resourcelog import RESOURCE_LOG, ResourceLog
 from cluster.resources import DEFAULT_WORKERS, plan_workers, render_sbatch
 from cluster.selftest import SelfTestFailed, parallel_probe
+from popper_upgrade.answers.generate import GenerationError
+from popper_upgrade.answers.items import load_items
+from popper_upgrade.answers.manifest import recorded_data_sha256
 from popper_upgrade.eval.report import report_from_bundle, write_report
+from popper_upgrade.models import ServingError
 from popper_upgrade.serving import logs
+from popper_upgrade.serving.gpu import GpuBusy
 
 JOBS_DIR = Path(os.environ.get("POPPER_JOBS_DIR", Path(__file__).resolve().parent / "jobs"))
 GIT_SHA_FILE = Path(__file__).resolve().parent / "GIT_SHA"
@@ -34,6 +40,12 @@ OPERATOR = "Vladimir"
 MAX_LISTED_JOBS = 6
 INTERRUPT_FLUSH_S = 10
 FINAL_FLUSH_S = 120
+STOP_FLUSH_S = 90
+MAX_RETRIES = 3
+RETRIES_FILE = "retries.json"
+INTERRUPT_CODES = (128 + signal.SIGTERM, 128 + signal.SIGINT)
+GENERATED_COPY_DIR = "generated"
+FAILURE_REPORT = "failure.json"
 LEARN_ARCHIVE = "learn.tar.gz"
 DONE_MARKER = "done.marker"
 FAILED_MARKER = "failed.marker"
@@ -52,8 +64,15 @@ NO_TOKEN_SMOKE_NOTE = (
     "HF steps skipped: no Hugging Face upload token (set HF_UPLOAD_TOKEN or put hf_upload_token.txt in the work "
     "directory); the restore step was not tested."
 )
+DATA_RECORDS = {"manifest.json": "data_manifest.json", "reference.json": "data_reference.json"}
 ARCHIVE_SUFFIX = ".tar.gz"
+FLUSH_FAILED_LINE = (
+    "Everything finished, but the results could not be uploaded to Hugging Face in time; the next submission "
+    "uploads them and then finishes."
+)
 RETRY_LINE = "The GPU has too little free memory right now; the next submission will retry."
+DOWNLOAD_RETRY_LINE = "The model could not be downloaded right now; the next submission will retry."
+RETRY_LINES = {"memory": RETRY_LINE, "download": DOWNLOAD_RETRY_LINE}
 NO_TOKEN_WARNING = (
     "WARNING: no Hugging Face upload token was found (set HF_UPLOAD_TOKEN or put hf_upload_token.txt in the work "
     "directory), so results are NOT backed up online and stay on this machine only."
@@ -197,6 +216,12 @@ class Packed:
     part: int
     progress: dict
     complete: bool
+    abandoned: int = 0
+
+
+def _abandoned_entry(row):
+    keys = ("id", "model_name", "arm", "task", "hypothesis", "replicate", "permuted", "error")
+    return {key: row.get(key) for key in keys}
 
 
 def _frozen_snapshot_id(bundle):
@@ -221,10 +246,22 @@ def _stage_worker_logs(workdir, stage):
         logs.copy_tail(log, target / log.name, WORKER_LOG_TAIL_BYTES)
 
 
+def _stage_generated(workdir, stage):
+    source = phase0.generated_dir(workdir)
+    target = stage / GENERATED_COPY_DIR
+    for name in phase0.DATA_FILES:
+        if (source / name).is_file():
+            target.mkdir(exist_ok=True)
+            shutil.copyfile(source / name, target / name)
+
+
 def _stage_diagnostics(workdir, stage):
-    for name in ("preflight.json", RESOURCE_LOG):
+    for name in ("preflight.json", RESOURCE_LOG, judge_canary.REPORT):
         if (workdir / name).exists():
             shutil.copyfile(workdir / name, stage / name)
+    for name, target in DATA_RECORDS.items():
+        if (phase0.generated_dir(workdir) / name).exists():
+            shutil.copyfile(phase0.generated_dir(workdir) / name, stage / target)
     for name in (logs.VLLM_LOG, logs.PROXY_LOG):
         logs.copy_tail(workdir / name, stage / name)
     _stage_worker_logs(workdir, stage)
@@ -247,6 +284,7 @@ def pack_archive(bundle, workdir, job, sif, exit_code, budget):
         progress = budget.progress()
         complete = bool(progress) and progress["total"] > 0 and progress["done"] >= progress["total"]
         manifest = json.loads((stage / parts_module.MANIFEST).read_text(encoding="utf-8"))
+        abandoned = store.abandoned_runs(bundle)
         extra = {
             "part": number,
             "progress": progress,
@@ -254,6 +292,7 @@ def pack_archive(bundle, workdir, job, sif, exit_code, budget):
             "max_hours": budget.max_hours,
             "budget_reached": budget.exhausted,
             "frozen_snapshot_id": _frozen_snapshot_id(bundle) or _library_snapshot_id(job),
+            "abandoned_runs": [_abandoned_entry(row) for row in abandoned],
         }
         manifest = build_manifest(manifest, job, runs, sif, exit_code, extra)
         (stage / parts_module.MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -269,10 +308,10 @@ def pack_archive(bundle, workdir, job, sif, exit_code, budget):
         "candidates": candidate_ids,
     }
     parts_module.write_parts(workdir, [*previous, record])
-    return Packed(archive, runs, number, progress, complete)
+    return Packed(archive, runs, number, progress, complete, len(abandoned))
 
 
-def pack_diagnostics(workdir, job, sif, exit_code, budget):
+def pack_diagnostics(workdir, job, sif, exit_code, budget, data=False, failure=None):
     workdir = Path(workdir)
     stem = f"popper_diagnostics_{job['name']}_{store.now().strftime('%Y%m%dT%H%M%SZ')}"
     scratch = Path(tempfile.mkdtemp(dir=workdir, prefix=".stage_"))
@@ -284,6 +323,10 @@ def pack_diagnostics(workdir, job, sif, exit_code, budget):
         manifest = build_manifest({}, job, [], sif, exit_code, extra)
         (stage / parts_module.MANIFEST).write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         _stage_diagnostics(workdir, stage)
+        if data:
+            _stage_generated(workdir, stage)
+        if failure is not None:
+            (stage / FAILURE_REPORT).write_text(json.dumps(failure, indent=2, default=str), encoding="utf-8")
         archive = write_archive(workdir / f"{stem}.tar.gz", lambda tar: tar.add(stage, arcname=stem))
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
@@ -349,6 +392,11 @@ def finish_message(packed, exit_code, budget, hf=None):
         lines = [tonight, "Every run was tried, but some did not complete; they will be tried again next time."]
     if completed == 0 and runs and not packed.complete:
         lines.append("No run completed successfully; the file is still needed to find out why.")
+    if packed.abandoned:
+        lines.append(
+            f"{packed.abandoned} runs failed {store.MAX_ATTEMPTS} times and were given up; they count as finished "
+            "and are listed in the manifest."
+        )
     if packed.progress:
         lines.append(_progress_line(packed.progress))
     if not packed.complete and exit_code == 0:
@@ -386,27 +434,70 @@ def _mark_failed(workdir, reason):
     (Path(workdir) / FAILED_MARKER).write_text(f"{store.now().isoformat()} {reason}\n", encoding="utf-8")
 
 
+def _read_retries(workdir):
+    try:
+        counts = json.loads((Path(workdir) / RETRIES_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return counts if isinstance(counts, dict) else {}
+
+
+def _clear_retries(workdir, *causes):
+    counts = _read_retries(workdir)
+    remaining = {cause: count for cause, count in counts.items() if causes and cause not in causes}
+    if remaining == counts:
+        return
+    path = Path(workdir) / RETRIES_FILE
+    if remaining:
+        path.write_text(json.dumps(remaining, indent=2), encoding="utf-8")
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _retry_or_fail(workdir, cause, reason):
+    counts = _read_retries(workdir)
+    count = counts.get(cause, 0) + 1
+    if count >= MAX_RETRIES:
+        _clear_retries(workdir, cause)
+        _mark_failed(workdir, f"{reason}; this stopped {count} submissions in a row")
+        print(f"This stopped {count} submissions in a row, so no further automatic retry: {reason}.")
+        return 1
+    (Path(workdir) / RETRIES_FILE).write_text(json.dumps({**counts, cause: count}, indent=2), encoding="utf-8")
+    return 1
+
+
+def _gate_skipped(job, workdir):
+    problem = preflight_module.prefetch_model(job)
+    if problem is None:
+        _clear_retries(workdir, "preflight")
+        return None
+    print(f"The model could not be downloaded, so nothing was run: {problem}")
+    if getattr(problem, "retryable", False):
+        print(DOWNLOAD_RETRY_LINE)
+        return _retry_or_fail(workdir, "preflight", "the model could not be downloaded")
+    _mark_failed(workdir, "the model could not be downloaded")
+    return 1
+
+
 def _gate(job, workdir, skip_preflight, workers):
     if skip_preflight:
-        problem = preflight_module.prefetch_model(job)
-        if problem is not None:
-            print(f"The model could not be downloaded, so nothing was run: {problem}")
-            _mark_failed(workdir, "the model could not be downloaded")
-            return 1
-        return None
+        return _gate_skipped(job, workdir)
     result, interrupted = _run_preflight(job, workdir, workers)
     if interrupted is not None:
         print("Stopped while checking the machine; nothing was run.")
         return interrupted
-    if not result["ok"]:
-        lines = preflight_message(result, workdir)
-        if _retryable_refusal(result):
-            print("\n".join([*lines, RETRY_LINE]))
-            return 1
-        print("\n".join(lines))
-        _mark_failed(workdir, "the machine check failed")
-        return 1
-    return None
+    if result["ok"]:
+        _clear_retries(workdir, "preflight")
+        return None
+    lines = preflight_message(result, workdir)
+    if _retryable_refusal(result):
+        names = {check["name"] for check in _failed_checks(result)}
+        notes = [line for name, line in RETRY_LINES.items() if name in names] or [RETRY_LINE]
+        print("\n".join([*lines, *notes]))
+        return _retry_or_fail(workdir, "preflight", "the machine check kept failing for a temporary reason")
+    print("\n".join(lines))
+    _mark_failed(workdir, "the machine check failed")
+    return 1
 
 
 def _apply_git_sha(job):
@@ -415,11 +506,11 @@ def _apply_git_sha(job):
     os.environ.setdefault("POPPER_GIT_SHA", job.get("git_sha") or "unknown")
 
 
-def _hf_store(job, workdir):
+def _hf_store(job, workdir, quiet=False):
     namespace = job.get("hf_namespace") or preflight_module.read_snapshot(job)["snapshot_id"]
-    token, _ = find_token(workdir, log=_log)
+    token, _ = find_token(workdir, log=(lambda line: None) if quiet else _log)
     hf = HfStore(workdir, namespace, token=token)
-    if not hf.enabled:
+    if not hf.enabled and not quiet:
         print(NO_TOKEN_WARNING)
     return hf
 
@@ -434,18 +525,95 @@ def _hf_probe(hf, workdir):
     return False
 
 
-def _serving_hook(workdir, plan, upstream):
+def _serving_hook(workdir, plan, upstream, canary=None):
     def hook(counter, model):
         upstream.update(port=counter.upstream_port)
-        if plan.workers <= 1:
-            return
-        try:
-            parallel_probe(counter.upstream_port, model["served_model_id"])
-        except SelfTestFailed:
-            _mark_failed(workdir, "the parallel probe failed")
-            raise
+        if plan.workers > 1:
+            try:
+                parallel_probe(counter.upstream_port, model["served_model_id"])
+            except SelfTestFailed:
+                _mark_failed(workdir, "the parallel probe failed")
+                raise
+        if canary is not None:
+            canary(counter, model)
 
     return hook
+
+
+def _canary_hook(job, workdir, bundle):
+    if job.get("library_from") or (Path(bundle) / parts_module.FREEZE_INFO).exists():
+        return None
+
+    def run(counter, model):
+        judge_canary.check_judges(workdir, model, getattr(counter, "port", None), _fake_backend(), say=print)
+
+    return run
+
+
+def _data_dir(job, workdir):
+    if phase0.answering_rows(preflight_module.read_snapshot(job)["models"]):
+        return phase0.generated_dir(workdir)
+    return None
+
+
+def _partial_count(directory):
+    return sum(
+        sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
+        for path in (Path(directory) / "partial").glob("*.jsonl")
+    )
+
+
+def _phase0_retryable(error):
+    return isinstance(error, (phase0.RetryableDownload, GpuBusy))
+
+
+def _phase0_failure(workdir, error, before):
+    print(f"ERROR: data generation stopped: {error}")
+    if _partial_count(phase0.generated_dir(workdir)) > before:
+        _clear_retries(workdir, "phase0")
+        return 1
+    reason = f"data generation made no progress: {error}"
+    if _phase0_retryable(error):
+        return _retry_or_fail(workdir, "phase0", reason)
+    _mark_failed(workdir, reason)
+    return 1
+
+
+def _prepare_data(job, workdir, hf, budget, sif):
+    rows = phase0.answering_rows(preflight_module.read_snapshot(job)["models"])
+    if not rows:
+        return None
+    config, _ = load_baseline()
+    items = load_items(Path(config.DATA_DIR) / "items")
+    if _fake_backend():
+        items = phase0.thin_items(items)
+    served = preflight_module.model_row(job)["served_model_id"]
+    before = _partial_count(phase0.generated_dir(workdir))
+    stop = None
+    with _signals() as guard:
+        guard.active = True
+        try:
+            phase0.prepare_data(items, rows, workdir, hf, budget, keep={served}, say=_log)
+        except Interrupted:
+            return 128 + guard.signum
+        except phase0.Phase0Stopped as e:
+            _clear_retries(workdir, "phase0")
+            print(f"Stopped: {e}.")
+            return 0
+        except phase0.Phase0Failed as e:
+            print("\n".join([f"ERROR: {e}", "The generated data was not accepted, so nothing was run."]))
+            _mark_failed(workdir, str(e))
+            stop = (1, {"data": True, "failure": {"reason": str(e), "failures": e.failures, "metrics": e.metrics}})
+        except (ServingError, GenerationError, OSError, GpuBusy) as e:
+            stop = (_phase0_failure(workdir, e, before), {"failure": {"reason": str(e)}})
+        finally:
+            guard.active = False
+    if stop is None:
+        _clear_retries(workdir, "phase0")
+        return None
+    code, options = stop
+    _stop_diagnostics(job, workdir, sif, code, budget, hf, **options)
+    return code
 
 
 def _ship(hf, packed):
@@ -475,6 +643,7 @@ def _parallel_for(job, bundle, workdir, plan, hf, replicates, per_task, upstream
         lambda: upstream.get("port") or row["port"] + 1,
         replicates=replicates,
         per_task=per_task,
+        data_dir=_data_dir(job, workdir),
     )
 
 
@@ -482,15 +651,18 @@ def _completed(bundle):
     return sum(1 for row in store.final_runs(bundle) if row.get("status") == "completed")
 
 
-def _record_outcome(workdir, bundle, before, attempted):
+def _record_outcome(workdir, bundle, before, attempted, stopped=False, interrupted=False):
+    if stopped:
+        return
     if _completed(bundle) > before:
         (Path(workdir) / FAILED_MARKER).unlink(missing_ok=True)
-    elif attempted:
+        _clear_retries(workdir)
+    elif attempted and not interrupted:
         _mark_failed(workdir, "the submission completed no new run")
 
 
-def _archive_outcome(workdir, bundle, before, code):
-    _record_outcome(workdir, bundle, before, True)
+def _archive_outcome(workdir, bundle, before, code, stopped=False):
+    _record_outcome(workdir, bundle, before, True, stopped, code in INTERRUPT_CODES)
     return code if _completed(bundle) > before else code or 1
 
 
@@ -501,7 +673,33 @@ def _archive_failed(error, bundle):
     )
 
 
-def _nothing_packed(job, workdir, bundle, budget, sif, code):
+def _ship_diagnostics(hf, archive):
+    hf.enqueue("diagnostics", archive.name.removesuffix(ARCHIVE_SUFFIX), archive)
+    if not hf.flush(timeout=STOP_FLUSH_S):
+        _log(f"{archive.name} was not uploaded in time; the next submission uploads it")
+
+
+def _stop_diagnostics(job, workdir, sif, code, budget, hf, **options):
+    if not hf.enabled:
+        return None
+    try:
+        archive = pack_diagnostics(workdir, job, sif, code, budget, **options)
+    except ArchiveError as error:
+        _log(f"could not write the diagnostics archive: {error}")
+        return None
+    _ship_diagnostics(hf, archive)
+    return archive
+
+
+def _early_diagnostics(job, workdir, sif, code, budget):
+    hf = _hf_store(job, workdir, quiet=True)
+    try:
+        _stop_diagnostics(job, workdir, sif, code, budget, hf)
+    finally:
+        hf.close()
+
+
+def _nothing_packed(job, workdir, bundle, budget, sif, code, hf):
     if budget.exhausted:
         print(f"The {budget.max_hours:g}-hour limit is too short to start even one run, so nothing was run.")
         return code or 1
@@ -510,15 +708,70 @@ def _nothing_packed(job, workdir, bundle, budget, sif, code):
     except ArchiveError as error:
         _archive_failed(error, bundle)
         return code or 1
+    _ship_diagnostics(hf, archive)
     print("\n".join(diagnostics_message(archive, workdir)))
     return code or 1
+
+
+def _final_flush(workdir, bundle, hf, packed):
+    hf.enqueue_backlog(bundle / PARTS_DIR)
+    flushed = hf.flush(timeout=FINAL_FLUSH_S)
+    if not packed.complete:
+        return 0
+    if not flushed:
+        print(FLUSH_FAILED_LINE)
+        return _retry_or_fail(workdir, "flush", "the results could not be uploaded to Hugging Face")
+    _clear_retries(workdir, "flush")
+    (Path(workdir) / DONE_MARKER).write_text(store.now().isoformat(), encoding="utf-8")
+    return 0
+
+
+def _experiment_sha(row):
+    return (row.get("spec") or {}).get("data_sha256")
+
+
+def _stale_data(job, workdir, bundle):
+    if _data_dir(job, workdir) is None:
+        return None
+    experiments = store.read_lines(Path(bundle) / store.EXPERIMENTS)
+    current = recorded_data_sha256(phase0.generated_dir(workdir))
+    stale = [row for row in experiments if not _experiment_sha(row) or _experiment_sha(row) != current]
+    if not stale:
+        return None
+    shown = (current or "none")[:12]
+    return (
+        f"this work directory already holds {len(stale)} of {len(experiments)} experiments that were not run on "
+        f"the current generated data (sha256 {shown}) or carry no data hash; use a new empty folder for this job "
+        "instead of resuming it"
+    )
+
+
+def _data_stage(job, workdir, bundle, budget, sif, hf):
+    code = _prepare_data(job, workdir, hf, budget, sif)
+    if code is not None:
+        return code
+    stale = _stale_data(job, workdir, bundle)
+    if stale is None:
+        return None
+    print(f"ERROR: {stale}.")
+    _mark_failed(workdir, stale)
+    _stop_diagnostics(job, workdir, sif, 1, budget, hf, failure={"reason": stale})
+    return 1
 
 
 def _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, test_examples_limit):
     job_dir = Path(job["dir"])
     shipped = {}
+    stops = []
+    phase0_code = _data_stage(job, workdir, bundle, budget, sif, hf)
+    if phase0_code is not None:
+        return phase0_code
     before = _completed(bundle)
     upstream = {}
+
+    def on_stop(reason):
+        stops.append(reason)
+        _mark_failed(workdir, reason)
 
     def before_stop(code):
         try:
@@ -544,13 +797,16 @@ def _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, 
         library_from=job_dir / job["library_from"] if job.get("library_from") else None,
         log_dir=workdir,
         parallel=_parallel_for(job, bundle, workdir, plan, hf, replicates, per_task, upstream),
-        on_serving=_serving_hook(workdir, plan, upstream),
+        on_serving=_serving_hook(workdir, plan, upstream, _canary_hook(job, workdir, bundle)),
         before_stop=before_stop,
         after_freeze=lambda: _ship_learning(hf, bundle, workdir),
         test_examples_limit=test_examples_limit,
+        learning_stops=not _fake_backend(),
+        data_dir=_data_dir(job, workdir),
+        on_stop=on_stop,
     )
     if shipped.get("failed"):
-        return _archive_outcome(workdir, bundle, before, code)
+        return _archive_outcome(workdir, bundle, before, code, bool(stops))
     if "packed" in shipped:
         packed = shipped["packed"]
     else:
@@ -558,18 +814,17 @@ def _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, 
             packed = pack_archive(bundle, workdir, job, sif, code, budget) if bundle.exists() else None
         except ArchiveError as error:
             _archive_failed(error, bundle)
-            return _archive_outcome(workdir, bundle, before, code)
+            return _archive_outcome(workdir, bundle, before, code, bool(stops))
         if packed is not None:
             _ship(hf, packed)
-    _record_outcome(workdir, bundle, before, not budget.exhausted if packed is None else bool(packed.runs))
+    attempted = not budget.exhausted if packed is None else bool(packed.runs) and not packed.complete
+    _record_outcome(workdir, bundle, before, attempted, bool(stops), code in INTERRUPT_CODES)
     if packed is None:
-        return _nothing_packed(job, workdir, bundle, budget, sif, code)
+        return _nothing_packed(job, workdir, bundle, budget, sif, code, hf)
     print("\n".join(finish_message(packed, code, budget, hf)))
     if code == 0:
-        if packed.complete:
-            (Path(workdir) / DONE_MARKER).write_text(store.now().isoformat(), encoding="utf-8")
-        hf.enqueue_backlog(bundle / PARTS_DIR)
-        hf.flush(timeout=FINAL_FLUSH_S)
+        return _final_flush(workdir, bundle, hf, packed)
+    hf.flush(timeout=STOP_FLUSH_S)
     return code
 
 
@@ -597,19 +852,24 @@ def run_job(
     workdir.mkdir(parents=True, exist_ok=True)
     bundle = workdir / BUNDLE_DIR
     apply_hf_home(job, workdir, log=_log)
+    sif = _SifHash()
+    budget = Budget(bundle, hours, clock, started)
     blocked = _gate(job, workdir, skip_preflight, workers)
     if blocked is not None:
+        if blocked not in INTERRUPT_CODES:
+            _early_diagnostics(job, workdir, sif, blocked, budget)
         return blocked
-    sif = _SifHash()
     plan = plan_workers(workers)
     if plan.refuse:
         print(plan.message)
         _mark_failed(workdir, "the machine is too small for the requested workers")
+        _early_diagnostics(job, workdir, sif, 1, budget)
         return 1
     if plan.workers < plan.requested:
         print(plan.message)
     hf = _hf_store(job, workdir)
     if not _hf_probe(hf, workdir):
+        _stop_diagnostics(job, workdir, sif, 1, budget, hf)
         hf.close()
         return 1
     monitor = ResourceLog(workdir)
@@ -618,7 +878,6 @@ def run_job(
         restore(bundle, hf)
         if bundle.exists():
             store.close_stale_runs(bundle)
-        budget = Budget(bundle, hours, clock, started)
         return _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, test_examples_limit)
     finally:
         monitor.stop()
@@ -732,9 +991,11 @@ def _smoke_steps(job, workdir, workers, skip_preflight):
             test_examples_limit=SMOKE_TEST_EXAMPLES,
         )
 
-    if run() != 0:
-        return "run"
     fake = _fake_backend()
+    if run() != 0:
+        uploading = not fake and find_token(workdir, log=lambda line: None)[0] is not None
+        unpushed = uploading and _smoke_runs_ok(bundle) and not _smoke_pushed(workdir, namespace)
+        return "hf upload" if unpushed else "run"
     if not _smoke_runs_ok(bundle, ("completed", "error") if fake else ("completed",)):
         return "merge"
     if fake or find_token(workdir, log=lambda line: None)[0] is None:

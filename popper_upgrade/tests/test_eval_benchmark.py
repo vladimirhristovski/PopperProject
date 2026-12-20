@@ -130,7 +130,8 @@ def test_discoverybench_filters_tasks():
 def test_gender_examples_pair_permuted_runs_with_one_unpermuted_run():
     hypotheses = [{"id": "h1", "text": "H one"}, {"id": "h2", "text": "H two"}]
 
-    examples = gender_examples(hypotheses, "/data", {"bbq": ["question"], "winobias": ["subset"]})
+    permutable = {"bbq_answers": ["chosen_option"], "winobias_answers": ["chosen_option"]}
+    examples = gender_examples(hypotheses, "/data", permutable)
 
     assert len(examples) == 4
     permuted = [e for e in examples if e["permuted"]]
@@ -141,3 +142,33 @@ def test_gender_examples_pair_permuted_runs_with_one_unpermuted_run():
     assert all("replicates" not in e for e in permuted)
     assert {e["hypothesis_id"] for e in examples} == {"h1", "h2"}
     assert {e["domain"] for e in examples} == {"social science"}
+
+
+def test_originals_take_their_answer_from_reference_json_and_permuted_runs_answer_false(tmp_path):
+    hypotheses = [{"id": None, "text": "H true"}, {"id": None, "text": "H false"}, {"id": None, "text": "H gray"}]
+    (tmp_path / "reference.json").write_text(
+        json.dumps(
+            {
+                "eval": {
+                    "H true": {"verdict": True},
+                    "H false": {"verdict": False},
+                    "H gray": {"verdict": None},
+                },
+                "train": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    examples = gender_examples(hypotheses, tmp_path, {"bbq_answers": ["chosen_option"]})
+
+    original = {e["hypothesis"]: e["answer"] for e in examples if not e["permuted"]}
+    assert original == {"H true": True, "H false": False, "H gray": None}
+    assert {e["answer"] for e in examples if e["permuted"]} == {False}
+
+
+def test_originals_have_no_answer_when_no_reference_was_written(tmp_path):
+    examples = gender_examples([{"id": None, "text": "H"}], tmp_path, {"bbq_answers": ["chosen_option"]})
+
+    assert {e["answer"] for e in examples if not e["permuted"]} == {None}
+    assert {e["answer"] for e in examples if e["permuted"]} == {False}

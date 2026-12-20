@@ -21,7 +21,7 @@ if [ -f failed.marker ]; then
 fi
 
 if [ "${POPPER_AUTO_RESUBMIT:-0}" = "1" ]; then
-    sbatch --dependency=afterany:$SLURM_JOB_ID "$0"
+    sbatch --dependency=afterany:$SLURM_JOB_ID "$0" || echo "WARNING: the automatic resubmission was refused; submit again by hand after this job ends." >&2
 fi
 
 exec singularity run --nv popper_qwen.sif --max-hours 22

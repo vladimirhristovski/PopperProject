@@ -205,4 +205,3 @@ def test_allow_unpriced_runs_unguarded_with_a_loud_warning(wired, capsys):
 def test_priced_models_do_not_need_the_flag_and_stay_guarded(wired):
     assert run_openai.main(["--model", "gpt-6-sol", "--library-from", wired["library_path"]]) == 0
     assert wired["budget_class"] == "CostGuard"
-

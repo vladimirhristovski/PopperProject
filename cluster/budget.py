@@ -44,11 +44,7 @@ def hint_seconds(spec_path, model_row):
 
 def completed_counts(bundle):
     phases = store.experiment_phases(bundle)
-    return Counter(
-        (store.run_phase(row, phases), row["arm"])
-        for row in store.final_runs(bundle)
-        if row.get("status") == "completed"
-    )
+    return Counter((store.run_phase(row, phases), row["arm"]) for row in store.settled_runs(bundle))
 
 
 def progress_report(bundle, plan):
@@ -85,16 +81,22 @@ class Budget:
     def elapsed(self):
         return self.clock() - self.started
 
-    def estimate(self, phase):
-        median = store.phase_median_seconds(self.bundle_dir, phase)
-        return median if median is not None else self.hint
+    def estimate(self, phase, arm=None):
+        for scope in (arm, None):
+            median = store.phase_median_seconds(self.bundle_dir, phase, scope)
+            if median is not None:
+                return median
+        return self.hint
+
+    def can_spend(self, seconds):
+        return self.limit is None or self.elapsed() + seconds + SAFETY_SECONDS <= self.limit
 
     def may_start(self, phase, arm=None):
         if self.limit is None:
             return True
         if self.exhausted:
             return False
-        if self.elapsed() + self.estimate(phase) + SAFETY_SECONDS > self.limit:
+        if self.elapsed() + self.estimate(phase, arm) + SAFETY_SECONDS > self.limit:
             self.exhausted = True
             return False
         return True

@@ -344,10 +344,17 @@ def _registry_models():
     return {model["name"]: model for model in json.loads(path.read_text(encoding="utf-8"))}
 
 
-def test_only_qwen_large_is_pinned_to_a_revision():
+def test_only_qwen_large_and_the_answering_models_are_pinned_to_a_revision():
     pinned = {name: model["revision"] for name, model in _registry_models().items() if model.get("revision")}
 
-    assert pinned == {"qwen-large": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"}
+    assert pinned == {
+        "qwen-large": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0",
+        "qwen3.5-0.8b": "2fc06364715b967f1860aea9cf38778875588b17",
+        "qwen3.5-2b": "15852e8c16360a2fea060d615a32b45270f8a8fc",
+        "qwen3.5-4b": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+        "qwen3.5-9b": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+        "qwen3.5-27b": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    }
 
 
 def test_llama_anchor_registry_entry():

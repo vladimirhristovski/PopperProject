@@ -37,7 +37,7 @@ def _fetch_run_skills(conn, run_ids):
 
 def _fetch_curator_decisions(conn, run_ids):
     rows = conn.execute(
-        "select d.run_id::text as run_id, d.skill_id::text as skill_id, d.verdict, r.hypothesis "
+        "select d.run_id::text as run_id, d.skill_id::text as skill_id, d.verdict, d.reason, r.hypothesis "
         "from skills.skill_decisions d join runs.runs r on r.id = d.run_id "
         "where d.trigger = 'pre_run' and d.decider = 'curator' and d.run_id::text = any(%s::text[])",
         (run_ids,),
@@ -63,8 +63,10 @@ def _assemble(experiment, runs, reviews, run_skills, decisions, references):
         for arm in planned:
             groups.setdefault((model, arm), [])
     rows = []
-    for (model, arm), group in sorted(groups.items()):
+    for (model, arm), attempts in sorted(groups.items()):
+        group = metrics.final_runs(attempts)
         ids = {run["id"] for run in group}
+        group_decisions = [row for row in decisions if row["run_id"] in ids]
         n_completed = len(metrics.completed(group))
         n_planned = planned.get(arm)
         rows.append(
@@ -72,6 +74,7 @@ def _assemble(experiment, runs, reviews, run_skills, decisions, references):
                 "model": model,
                 "arm": arm,
                 "n_runs": len(group),
+                "attempts": metrics.attempts(attempts),
                 "n_completed": n_completed,
                 "n_planned": n_planned,
                 "completeness": n_completed / n_planned if n_planned else None,
@@ -79,12 +82,13 @@ def _assemble(experiment, runs, reviews, run_skills, decisions, references):
                 "power": metrics.power(group),
                 "accuracy": metrics.accuracy(group),
                 "error_rate": metrics.error_rate(group),
+                "zero_tests": metrics.zero_tests(group),
                 "cost": metrics.cost(group),
+                "truncation": metrics.truncation(group),
                 "reviewer": metrics.reviewer_stats(group, reviews),
                 "skill_usage": metrics.skill_usage([row for row in run_skills if row["run_id"] in ids], ids),
-                "curator": metrics.curator_agreement(
-                    [row for row in decisions if row["run_id"] in ids], references
-                ),
+                "curator": metrics.curator_agreement(group_decisions, references),
+                "curator_errors": metrics.curator_errors(group, group_decisions),
                 "control_degenerate": any(run.get("control_degenerate") for run in group),
             }
         )
@@ -98,13 +102,19 @@ def _assemble(experiment, runs, reviews, run_skills, decisions, references):
     }
 
 
+def _learning_spend(runs):
+    spend = metrics.attempts(runs)
+    return {key: spend[key] for key in ("tokens_in", "tokens_out", "cost_usd")}
+
+
 def _db_learning(conn, experiment, runs):
     learn_id = experiment["spec"].get("learn_experiment_id")
     if not learn_id:
         return None
     learn = conn.execute("select spec from runs.experiments where id = %s", (learn_id,)).fetchone()
     learn_runs = conn.execute(
-        "select id::text as id, status from runs.runs where experiment_id = %s", (learn_id,)
+        "select id::text as id, status, tokens_in, tokens_out, cost_usd from runs.runs where experiment_id = %s",
+        (learn_id,),
     ).fetchall()
     ids = [run["id"] for run in learn_runs]
     candidates = conn.execute(
@@ -131,6 +141,7 @@ def _db_learning(conn, experiment, runs):
         "n_runs": len(learn_runs),
         "n_completed": sum(1 for run in learn_runs if run["status"] == "completed"),
         "n_errors": sum(1 for run in learn_runs if run["status"] == "error"),
+        **_learning_spend(learn_runs),
         "candidates": len(candidates),
         "learned_skills": learned,
         "approved_skills": approved_total,
@@ -180,6 +191,7 @@ def _bundle_learning(directory, experiments, merged_runs):
         "n_runs": len(runs),
         "n_completed": sum(1 for run in runs if run.get("status") == "completed"),
         "n_errors": sum(1 for run in runs if run.get("status") == "error"),
+        **_learning_spend(runs),
         "candidates": info.get("candidates"),
         "learned_skills": info.get("learned_skills"),
         "approved_skills": info.get("approved_skills"),
@@ -230,7 +242,9 @@ def report_from_parts(paths, experiment_id=None, references=()):
 
 
 def _flatten(prefix, value, out):
-    if isinstance(value, dict):
+    if prefix.endswith("_dist"):
+        out[prefix] = json.dumps(value)
+    elif isinstance(value, dict):
         for key, inner in value.items():
             _flatten(f"{prefix}_{key}" if prefix else key, inner, out)
     elif isinstance(value, tuple | list) and prefix.endswith("_ci"):
@@ -258,6 +272,14 @@ def _fmt(value, digits=1):
     return "-" if value is None else f"{value:.{digits}f}"
 
 
+def _dist(counts):
+    return ", ".join(f"{tests}: {count}" for tests, count in counts.items()) or "-"
+
+
+def _sum_tokens(spend):
+    return metrics.total([spend["tokens_in"], spend["tokens_out"]])
+
+
 def _table(headers, rows):
     lines = ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
     lines.extend("| " + " | ".join(row) + " |" for row in rows)
@@ -276,6 +298,8 @@ def _render_learning(learning):
         "",
         f"- learning runs: {learning['n_runs']} ({learning['n_completed']} completed, {learning['n_errors']} errors)"
         + (f", {learning['n_planned']} planned" if learning.get("n_planned") else ""),
+        f"- learning spend: {_fmt(learning.get('tokens_in'), 0)} tokens in, {_fmt(learning.get('tokens_out'), 0)} "
+        f"tokens out, cost USD {_fmt(learning.get('cost_usd'), 2)}",
         f"- candidate skills proposed: {learning['candidates']}",
         f"- new skills approved: {learning['learned_skills']}",
         f"- approved skills in the frozen library: {learning['approved_skills']}",
@@ -290,11 +314,14 @@ def render_markdown(report):
     experiment = report["experiment"]
     rows = report["rows"]
     outcomes = _table(
-        ["model", "arm", "runs", "completed", "planned", "complete", "error rate", "Type-I", "power", "accuracy"],
+        ["model", "arm", "attempts", "failed attempts", "runs", "completed", "planned", "complete", "error rate",
+         "Type-I", "power", "accuracy"],
         [
             [
                 row["model"],
                 _label(row),
+                str(row["attempts"]["n_attempts"]),
+                str(row["attempts"]["errored_attempts"]),
                 str(row["n_runs"]),
                 str(row["n_completed"]),
                 "-" if row["n_planned"] is None else str(row["n_planned"]),
@@ -308,23 +335,30 @@ def render_markdown(report):
         ],
     )
     costs = _table(
-        ["model", "arm", "tokens in", "tokens out", "tests", "wall s", "tokens per correct"],
+        ["model", "arm", "tokens in", "tokens out", "cost USD", "tests", "tests distribution", "wall s",
+         "truncated runs", "length finishes", "all-attempt tokens", "all-attempt cost USD"],
         [
             [
                 row["model"],
                 _label(row),
                 _fmt(row["cost"]["tokens_in"]["mean"], 0),
                 _fmt(row["cost"]["tokens_out"]["mean"], 0),
+                _fmt(row["cost"]["cost_usd"]["mean"], 3),
                 _fmt(row["cost"]["n_tests"]["mean"]),
+                _dist(row["cost"]["n_tests_dist"]),
                 _fmt(row["cost"]["wall_time_s"]["mean"]),
-                _fmt(row["cost"]["cost_per_correct"], 0),
+                str(row["truncation"]["runs_truncated"]),
+                str(row["truncation"]["length_finishes"]),
+                _fmt(_sum_tokens(row["attempts"]), 0),
+                _fmt(row["attempts"]["cost_usd"], 2),
             ]
             for row in rows
         ],
     )
     skills = _table(
         ["model", "arm", "injections/run", "runs with injection", "reviews", "rejection rate", "override rate",
-         "mean attempts", "curator n", "curator agreement", "curator kappa"],
+         "mean attempts", "reviewer errors", "unreviewed", "unreviewed share", "curator n", "curator agreement",
+         "curator kappa", "curator errors"],
         [
             [
                 row["model"],
@@ -335,9 +369,28 @@ def render_markdown(report):
                 _fmt(row["reviewer"]["rejection_rate"], 2),
                 _fmt(row["reviewer"]["override_rate"], 2),
                 _fmt(row["reviewer"]["mean_attempts"], 2),
+                str(row["reviewer"]["errors"]),
+                str(row["reviewer"]["unreviewed"]),
+                _fmt(row["reviewer"]["unreviewed_fraction"], 2),
                 str(row["curator"]["n"]),
                 _fmt(row["curator"]["agreement"], 2),
                 _fmt(row["curator"]["kappa"], 2),
+                str(row["curator_errors"]["n"]),
+            ]
+            for row in rows
+        ],
+    )
+    sensitivity = _table(
+        ["model", "arm", "zero-test runs", "Type-I excl. zero-test", "power excl. zero-test",
+         "accuracy excl. zero-test"],
+        [
+            [
+                row["model"],
+                _label(row),
+                str(row["zero_tests"]["n"]),
+                _fmt_rate(row["zero_tests"]["type1"]),
+                _fmt_rate(row["zero_tests"]["power"]),
+                _fmt_rate(row["zero_tests"]["accuracy"]),
             ]
             for row in rows
         ],
@@ -350,7 +403,9 @@ def render_markdown(report):
         f"- experiment id: `{experiment['id']}`\n"
         f"- library snapshot id: {', '.join(f'`{i}`' for i in report['snapshot_ids']) or '-'}\n"
         f"- git SHA: {', '.join(f'`{i}`' for i in report['git_shas']) or '-'}\n\n"
-        f"{learning}## Outcomes\n\n{outcomes}\n\n## Cost\n\n{costs}\n\n## Skills, reviewer and curator\n\n{skills}\n\n"
+        f"{learning}## Outcomes\n\n{outcomes}\n\n"
+        f"## Sensitivity excluding runs that stopped with zero tests\n\n{sensitivity}\n\n"
+        f"## Cost\n\n{costs}\n\n## Skills, reviewer and curator\n\n{skills}\n\n"
         f"## Prompt hashes\n\n{prompts}\n\n## Experiment spec\n\n```json\n{spec}\n```\n"
     )
 

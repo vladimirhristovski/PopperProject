@@ -7,7 +7,7 @@ from config import (
     ALPHA,
     ANTHROPIC_API_KEY,
     CLAUDE_MODEL,
-    DATA_DIR,
+    GENERATED_DIR,
     HYPOTHESES,
     MAX_RETRY,
     MAX_TESTS,
@@ -52,7 +52,7 @@ def run(results_file="results/results_claude.csv"):
 
         try:
             agent = Popper(llm=CLAUDE_MODEL, plot_agent_architecture=False, domain="social science")
-            agent.register_data(data_path=DATA_DIR, loader_type="custom")
+            agent.register_data(data_path=GENERATED_DIR, loader_type="custom")
             agent.configure(
                 alpha=ALPHA,
                 max_num_of_tests=MAX_TESTS,

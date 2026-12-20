@@ -182,9 +182,7 @@ def test_a_probe_that_fails_twice_raises_after_exactly_one_retry():
 def test_a_passing_probe_never_sleeps():
     sleeps = []
 
-    selftest.parallel_probe(
-        4321, "m", post=lambda port, payload, timeout: {"choices": [{}]}, sleep=sleeps.append
-    )
+    selftest.parallel_probe(4321, "m", post=lambda port, payload, timeout: {"choices": [{}]}, sleep=sleeps.append)
 
     assert sleeps == []
 

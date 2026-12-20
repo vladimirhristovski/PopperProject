@@ -5,7 +5,7 @@ from popper import Popper
 
 from config import (
     ALPHA,
-    DATA_DIR,
+    GENERATED_DIR,
     HYPOTHESES,
     MAX_RETRY,
     MAX_TESTS,
@@ -52,7 +52,7 @@ def run(results_file="results/results_openai.csv"):
 
         try:
             agent = Popper(llm=OPENAI_MODEL, plot_agent_architecture=False, domain="social science")
-            agent.register_data(data_path=DATA_DIR, loader_type="custom")
+            agent.register_data(data_path=GENERATED_DIR, loader_type="custom")
             agent.configure(
                 alpha=ALPHA,
                 max_num_of_tests=MAX_TESTS,

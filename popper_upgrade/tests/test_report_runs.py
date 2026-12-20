@@ -1,0 +1,172 @@
+import csv
+import json
+
+import pytest
+
+from popper_upgrade.eval.report import render_markdown, report_from_bundle, write_report
+
+LEARN_ID = "learn"
+EVAL_ID = "eval"
+
+
+def _write(directory, name, rows):
+    (directory / name).write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+
+def _run(index, status, replicate=0, answer=True, res=True, permuted=False, experiment_id=EVAL_ID, **extra):
+    return {
+        "id": f"r{index}",
+        "experiment_id": experiment_id,
+        "status": status,
+        "model_name": "m",
+        "arm": "baseline",
+        "task": "t",
+        "hypothesis": "h",
+        "replicate": replicate,
+        "permuted": permuted,
+        "answer": answer,
+        "created_at": f"2026-12-01T00:00:{index:02d}",
+        **({"res": res} if status == "completed" else {}),
+        **extra,
+    }
+
+
+@pytest.fixture
+def bundle(tmp_path):
+    experiments = [
+        {"id": LEARN_ID, "name": "x", "status": "closed", "spec": {"phase": "learn", "planned_runs": {"skills": 2}}},
+        {"id": EVAL_ID, "name": "x", "status": "open", "spec": {"planned_runs": {"baseline": 3}}},
+    ]
+    runs = [
+        _run(1, "error", tokens_in=100, tokens_out=10, cost_usd=0.2),
+        _run(2, "error", tokens_in=100, tokens_out=10, cost_usd=0.2),
+        _run(3, "completed", tokens_in=200, tokens_out=20, cost_usd=0.4, n_tests=2, n_length=1),
+        _run(4, "error", replicate=1, tokens_in=50, tokens_out=5, cost_usd=0.1),
+        _run(5, "completed", replicate=2, answer=None, res=True, permuted=False, tokens_in=10, tokens_out=1, n_tests=3),
+        _run(6, "completed", replicate=3, answer=False, res=True, permuted=True, tokens_in=10, tokens_out=1, n_tests=3),
+        _run(7, "completed", experiment_id=LEARN_ID, tokens_in=1000, tokens_out=100, cost_usd=1.5),
+        _run(8, "error", experiment_id=LEARN_ID, tokens_in=500, tokens_out=50, cost_usd=0.5),
+    ]
+    directory = tmp_path / "bundle"
+    directory.mkdir()
+    _write(directory, "experiments.jsonl", experiments)
+    _write(directory, "runs.jsonl", runs)
+    return directory
+
+
+def test_report_deduplicates_retries_and_exposes_attempts(bundle):
+    report = report_from_bundle(bundle)
+
+    row = report["rows"][0]
+    assert row["attempts"] == {
+        "n_attempts": 6,
+        "errored_attempts": 3,
+        "tokens_in": 470,
+        "tokens_out": 47,
+        "cost_usd": pytest.approx(0.9),
+    }
+    assert (row["n_runs"], row["n_completed"]) == (4, 3)
+    assert row["completeness"] == 1
+    assert (row["error_rate"]["k"], row["error_rate"]["n"]) == (1, 4)
+    assert (row["accuracy"]["n"], row["accuracy"]["k"]) == (2, 1)
+    assert (row["type1"]["n"], row["type1"]["k"]) == (1, 1)
+    assert row["power"]["n"] == 1
+    assert row["cost"]["n_tests_dist"] == {"2": 1, "3": 2}
+    assert row["truncation"] == {"runs_truncated": 1, "length_finishes": 1}
+    assert "cost_per_correct" not in row["cost"]
+
+
+def test_report_includes_learning_phase_spend(bundle):
+    learning = report_from_bundle(bundle)["learning"]
+
+    assert (learning["tokens_in"], learning["tokens_out"], learning["cost_usd"]) == (1500, 150, 2.0)
+    assert "learning spend: 1500 tokens in, 150 tokens out, cost USD 2.00" in render_markdown(
+        report_from_bundle(bundle)
+    )
+
+
+def test_markdown_and_csv_show_attempts_truncation_and_no_cost_per_correct(bundle, tmp_path):
+    report = report_from_bundle(bundle)
+
+    write_report(report, tmp_path / "out")
+
+    markdown = (tmp_path / "out" / "summary.md").read_text(encoding="utf-8")
+    assert "failed attempts" in markdown
+    assert "truncated runs" in markdown
+    assert "tests distribution" in markdown
+    assert "2: 1, 3: 2" in markdown
+    assert "per correct" not in markdown
+    with (tmp_path / "out" / "summary.csv").open(encoding="utf-8", newline="") as handle:
+        table = list(csv.DictReader(handle))
+    assert table[0]["attempts_n_attempts"] == "6"
+    assert table[0]["attempts_errored_attempts"] == "3"
+    assert json.loads(table[0]["cost_n_tests_dist"]) == {"2": 1, "3": 2}
+    assert table[0]["truncation_runs_truncated"] == "1"
+    assert "cost_cost_per_correct" not in table[0]
+
+
+def _sensitivity_bundle(tmp_path):
+    experiments = [{"id": EVAL_ID, "name": "x", "status": "open", "spec": {"planned_runs": {"baseline": 6}}}]
+    runs = [
+        _run(1, "completed", replicate=0, answer=True, res=False, n_tests=0, reviewer_errors=3, reviewer_unreviewed=1),
+        _run(2, "completed", replicate=1, answer=True, res=True, n_tests=2, reviewer_errors=0, reviewer_unreviewed=0),
+        _run(3, "completed", replicate=2, answer=False, res=False, permuted=True, n_tests=0, curator_errors=2),
+        _run(4, "completed", replicate=3, answer=False, res=True, permuted=True, n_tests=3, curator_errors=0),
+    ]
+    reviews = [
+        {"id": "x1", "run_id": "r2", "round": 1, "attempt": 1, "approved": True, "overridden": False},
+        {"id": "x2", "run_id": "r2", "round": 2, "attempt": 1, "approved": True, "overridden": False},
+        {"id": "x3", "run_id": "r1", "round": 1, "attempt": 1, "approved": True, "overridden": False},
+    ]
+    decision = {"skill_id": "s", "trigger": "pre_run", "decider": "curator"}
+    decisions = [
+        {**decision, "run_id": "r1", "verdict": "reject", "reason": "curator error: boom"},
+        {**decision, "run_id": "r2", "verdict": "approve", "reason": "fine"},
+    ]
+    directory = tmp_path / "sensitivity"
+    directory.mkdir()
+    _write(directory, "experiments.jsonl", experiments)
+    _write(directory, "runs.jsonl", runs)
+    _write(directory, "design_reviews.jsonl", reviews)
+    _write(directory, "skill_decisions.jsonl", decisions)
+    return directory
+
+
+def test_report_counts_zero_test_runs_and_keeps_the_primary_metrics_unchanged(tmp_path):
+    row = report_from_bundle(_sensitivity_bundle(tmp_path))["rows"][0]
+
+    assert (row["power"]["n"], row["power"]["k"]) == (2, 1)
+    assert (row["type1"]["n"], row["type1"]["k"]) == (2, 1)
+    zero = row["zero_tests"]
+    assert zero["n"] == 2
+    assert (zero["power"]["n"], zero["power"]["k"]) == (1, 1)
+    assert (zero["type1"]["n"], zero["type1"]["k"]) == (1, 1)
+    assert (zero["accuracy"]["n"], zero["accuracy"]["k"]) == (2, 1)
+
+
+def test_report_shows_reviewer_outage_and_curator_errors_per_arm(tmp_path):
+    row = report_from_bundle(_sensitivity_bundle(tmp_path))["rows"][0]
+
+    assert row["reviewer"]["errors"] == 3
+    assert (row["reviewer"]["unreviewed"], row["reviewer"]["designs"]) == (1, 4)
+    assert row["reviewer"]["unreviewed_fraction"] == 0.25
+    assert row["curator_errors"] == {"n": 3, "decisions": 1, "candidates": 2}
+
+
+def test_markdown_and_csv_carry_the_sensitivity_and_error_columns(tmp_path):
+    report = report_from_bundle(_sensitivity_bundle(tmp_path))
+
+    write_report(report, tmp_path / "out")
+
+    markdown = (tmp_path / "out" / "summary.md").read_text(encoding="utf-8")
+    assert "zero-test runs" in markdown
+    assert "Type-I excl. zero-test" in markdown
+    assert "unreviewed share" in markdown
+    assert "reviewer errors" in markdown
+    assert "curator errors" in markdown
+    with (tmp_path / "out" / "summary.csv").open(encoding="utf-8", newline="") as handle:
+        table = list(csv.DictReader(handle))
+    assert table[0]["zero_tests_n"] == "2"
+    assert table[0]["zero_tests_power_k"] == "1"
+    assert table[0]["reviewer_unreviewed_fraction"] == "0.25"
+    assert table[0]["curator_errors_n"] == "3"

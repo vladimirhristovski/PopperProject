@@ -5,18 +5,21 @@ RUN_COLUMNS = set(
     skills_enabled reviewer_enabled human_review model_id model_name temperature seed alpha aggregate_test
     max_num_of_tests max_retry time_limit domain datasets permuted permute_seed library_snapshot_id popper_version
     git_sha pins_hash res res_stat n_tests parsed_result reviewer_rejections reviewer_overrides tokens_in tokens_out
-    wall_time_s trajectory_path error answer task replicate control_degenerate cost_usd""".split()
+    wall_time_s trajectory_path error answer task replicate control_degenerate cost_usd split reviewer_errors
+    reviewer_unreviewed finish_reasons n_length data_sha256 curator_errors""".split()
 )
 EXPERIMENT_COLUMNS = set("id name spec status created_at".split())
 RUN_SKILL_COLUMNS = set("run_id skill_id role round similarity".split())
-DESIGN_REVIEW_COLUMNS = set("id run_id round attempt proposal approved reason overridden created_at".split())
+DESIGN_REVIEW_COLUMNS = set(
+    "id run_id round attempt proposal approved reason overridden created_at prompt_version_id".split()
+)
 DECISION_COLUMNS = set(
     "id skill_id run_id trigger decider user_id verdict reason model prompt_version_id created_at".split()
 )
 
 TABLES = {
     "runs.experiments": (EXPERIMENT_COLUMNS, {"spec"}),
-    "runs.runs": (RUN_COLUMNS, {"datasets", "parsed_result"}),
+    "runs.runs": (RUN_COLUMNS, {"datasets", "parsed_result", "finish_reasons"}),
     "runs.run_skills": (RUN_SKILL_COLUMNS, set()),
     "runs.design_reviews": (DESIGN_REVIEW_COLUMNS, set()),
     "skills.skill_decisions": (DECISION_COLUMNS, set()),
@@ -32,6 +35,16 @@ def run_key(row):
         row.get("replicate"),
         bool(row.get("permuted")),
     )
+
+
+def failed_run_errors(rows):
+    done = {run_key(row) for row in rows if row.get("status") == "completed"}
+    failed = {}
+    for row in rows:
+        key = run_key(row)
+        if row.get("status") == "error" and key not in done:
+            failed[key] = row.get("error")
+    return failed
 
 
 def check_columns(row, allowed):

@@ -100,7 +100,11 @@ def test_gpu_processes_lists_pid_name_and_memory():
 
     assert listed == ["123 python 4096 MiB", "456 /usr/bin/vllm 30000 MiB"]
     assert run.calls[0] == [
-        "nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits", "-i", "0",
+        "nvidia-smi",
+        "--query-compute-apps=pid,process_name,used_memory",
+        "--format=csv,noheader,nounits",
+        "-i",
+        "0",
     ]
     assert gpu_processes(_runner(error=OSError("x"))) == []
     plain = _runner("")

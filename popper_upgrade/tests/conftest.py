@@ -28,7 +28,7 @@ class _ApproveAllReviewer:
     def __init__(self):
         self.calls = []
 
-    def review(self, main_hypothesis, proposal, prior_designs):
+    def review(self, main_hypothesis, proposal, prior_designs, data=None):
         self.calls.append((main_hypothesis, proposal, list(prior_designs)))
         return True, "ok"
 
@@ -130,7 +130,7 @@ def job_env(monkeypatch, tmp_path):
     import popper_upgrade.models as models_module
     import popper_upgrade.run as run_module
     import popper_upgrade.runner as runner_module
-    from cluster import common
+    from cluster import common, judge_canary
     from cluster import preflight as preflight_module
     from popper_upgrade.tests.fakes import FakeEmbedder, FakePopper, patch_agent_classes, write_job
 
@@ -174,11 +174,15 @@ def job_env(monkeypatch, tmp_path):
 
     config, popper_common = common.load_baseline()
     data_dir = tmp_path / "data"
-    data_dir.mkdir()
-    (data_dir / "bbq.csv").write_text("context,question\nc1,q1\nc2,q2\nc3,q3\n", encoding="utf-8")
+    (data_dir / "generated").mkdir(parents=True)
+    (data_dir / "generated" / "bbq_answers.csv").write_text(
+        "context,chosen_option\nc1,A\nc2,B\nc3,C\n", encoding="utf-8"
+    )
     monkeypatch.setattr(config, "DATA_DIR", str(data_dir))
+    monkeypatch.setenv("POPPER_DATA_DIR", str(data_dir))
     monkeypatch.setattr(popper_common, "check_data", lambda: [])
     monkeypatch.setattr(common, "Embedder", FakeEmbedder)
+    monkeypatch.setattr(judge_canary, "check_judges", lambda *args, **kwargs: None)
     monkeypatch.setattr(preflight_module, "prefetch_model", lambda job, say=print: None)
     monkeypatch.setattr(experiment_module, "server_responding", lambda port, **kwargs: True)
     monkeypatch.setattr(models_module, "VllmServer", Server)

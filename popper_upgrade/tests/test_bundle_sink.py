@@ -75,3 +75,50 @@ def test_candidate_dedup_survives_reopening_bundle(tmp_path):
     reopened = BundleSink(tmp_path / "bundle", snapshot)
 
     assert reopened.add_candidate_skill(_skill("", "B", approved=None)) is None
+
+
+def _pre_run(sink, run_id, skill_id, verdict, reason="r", decider="curator", trigger="pre_run"):
+    return sink.add_skill_decision(
+        {
+            "skill_id": skill_id,
+            "run_id": run_id,
+            "trigger": trigger,
+            "decider": decider,
+            "verdict": verdict,
+            "reason": reason,
+        }
+    )
+
+
+def test_curation_decisions_are_scoped_to_experiment_and_hypothesis(tmp_path):
+    sink, _ = _sink(tmp_path)
+    mine = sink.create_run({"hypothesis": "H1", "arm": "skills", "experiment_id": "e1"})
+    other_hypothesis = sink.create_run({"hypothesis": "H2", "arm": "skills", "experiment_id": "e1"})
+    other_experiment = sink.create_run({"hypothesis": "H1", "arm": "skills", "experiment_id": "e2"})
+    _pre_run(sink, mine, "s1", "approve")
+    _pre_run(sink, other_hypothesis, "s2", "approve")
+    _pre_run(sink, other_experiment, "s3", "approve")
+    _pre_run(sink, mine, "s4", "approve", decider="human")
+    _pre_run(sink, mine, "s5", "approve", trigger="entry")
+
+    rows = sink.curation_decisions("e1", "H1")
+
+    assert rows == [{"skill_id": "s1", "verdict": "approve", "reason": "r"}]
+
+
+def test_curation_decisions_come_back_oldest_first_across_peers(tmp_path):
+    (tmp_path / "a").mkdir()
+    first, _ = _sink(tmp_path / "a")
+    run = first.create_run({"hypothesis": "H", "arm": "skills", "experiment_id": "e1"})
+    _pre_run(first, run, "s1", "reject", "early")
+    peer_dir = tmp_path / "a" / "bundle"
+    embedder = FakeEmbedder()
+    snapshot = SnapshotSkillSource(write_snapshot(tmp_path / "snap2.json", [], embedder), embedder)
+    second = BundleSink(tmp_path / "b" / "bundle", snapshot, peers=[peer_dir])
+    later = second.create_run({"hypothesis": "H", "arm": "skills", "experiment_id": "e1"})
+    _pre_run(second, later, "s1", "approve", "late")
+
+    rows = second.curation_decisions("e1", "H")
+
+    assert [row["reason"] for row in rows] == ["early", "late"]
+    assert first.curation_decisions("e1", "H") == [rows[0]]

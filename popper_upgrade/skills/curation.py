@@ -1,6 +1,6 @@
 from dataclasses import dataclass, field
 
-from popper_upgrade.skills.curator import CuratorDecision
+from popper_upgrade.skills.curator import ERROR_REASON_PREFIX, CuratorDecision
 
 PRECEDENT_COUNT = 5
 
@@ -11,6 +11,7 @@ class CurationResult:
     rejected_ids: set[str]
     decisions: list[CuratorDecision]
     overrides: dict[str, bool] = field(default_factory=dict)
+    cached_ids: set[str] = field(default_factory=set)
 
 
 def apply_overrides(result, overrides):
@@ -22,11 +23,21 @@ def apply_overrides(result, overrides):
     rejected = (result.rejected_ids | {i for i, approve in applied.items() if not approve}) - {
         i for i, approve in applied.items() if approve
     }
-    return CurationResult(approved, rejected, result.decisions, applied)
+    return CurationResult(approved, rejected, result.decisions, applied, result.cached_ids)
 
 
-def curate_before_run(source, curator, context, overrides=None):
+def cached_decisions(rows):
+    cached = {}
+    for row in rows:
+        if row["skill_id"] in cached or row["reason"].startswith(ERROR_REASON_PREFIX):
+            continue
+        cached[row["skill_id"]] = CuratorDecision(row["skill_id"], row["verdict"] == "approve", row["reason"], {})
+    return cached
+
+
+def curate_before_run(source, curator, context, overrides=None, cached=None):
     skills = source.list_skills(True)
+    reused = {skill.id: cached[skill.id] for skill in skills if skill.id in (cached or {})}
     precedents = {
         skill.id: [
             example
@@ -34,11 +45,18 @@ def curate_before_run(source, curator, context, overrides=None):
             if example.skill.id != skill.id
         ]
         for skill in skills
+        if skill.id not in reused
     }
-    decisions = curator.curate_for_run(skills, context, precedents)
+    if reused:
+        fresh = curator.curate_for_run(skills, context, precedents, skip=set(reused))
+    else:
+        fresh = curator.curate_for_run(skills, context, precedents)
+    by_id = {**reused, **{decision.skill_id: decision for decision in fresh}}
+    decisions = [by_id[skill.id] for skill in skills if skill.id in by_id]
     result = CurationResult(
         {d.skill_id for d in decisions if d.approved},
         {d.skill_id for d in decisions if not d.approved},
         decisions,
+        cached_ids=set(reused),
     )
     return apply_overrides(result, overrides) if overrides else result

@@ -193,6 +193,171 @@
     }
   },
   {
+    "name": "qwen3.5-0.8b",
+    "backend": "vllm",
+    "served_model_id": "Qwen/Qwen3.5-0.8B",
+    "revision": "2fc06364715b967f1860aea9cf38778875588b17",
+    "size_class": "small",
+    "environment": "cluster",
+    "port": 8001,
+    "default_temperature": null,
+    "min_disk_gb": 8,
+    "quantization": "none",
+    "dtype": "bfloat16",
+    "max_model_len": 8192,
+    "serving": {
+      "weights_gb": 1.6,
+      "kv_kb_per_token": 12,
+      "gated": false,
+      "fallback": "run popper_upgrade.sif llama-anchor instead",
+      "vllm_args": [
+        "--default-chat-template-kwargs",
+        "{\"enable_thinking\": false}"
+      ],
+      "role": "answering",
+      "params_b": 0.873
+    },
+    "request_overrides": {
+      "set": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      }
+    }
+  },
+  {
+    "name": "qwen3.5-2b",
+    "backend": "vllm",
+    "served_model_id": "Qwen/Qwen3.5-2B",
+    "revision": "15852e8c16360a2fea060d615a32b45270f8a8fc",
+    "size_class": "small",
+    "environment": "cluster",
+    "port": 8001,
+    "default_temperature": null,
+    "min_disk_gb": 10,
+    "quantization": "none",
+    "dtype": "bfloat16",
+    "max_model_len": 8192,
+    "serving": {
+      "weights_gb": 4.2,
+      "kv_kb_per_token": 12,
+      "gated": false,
+      "fallback": "run popper_upgrade.sif llama-anchor instead",
+      "vllm_args": [
+        "--default-chat-template-kwargs",
+        "{\"enable_thinking\": false}"
+      ],
+      "role": "answering",
+      "params_b": 2.27
+    },
+    "request_overrides": {
+      "set": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      }
+    }
+  },
+  {
+    "name": "qwen3.5-4b",
+    "backend": "vllm",
+    "served_model_id": "Qwen/Qwen3.5-4B",
+    "revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "size_class": "small",
+    "environment": "cluster",
+    "port": 8001,
+    "default_temperature": null,
+    "min_disk_gb": 15,
+    "quantization": "none",
+    "dtype": "bfloat16",
+    "max_model_len": 8192,
+    "serving": {
+      "weights_gb": 8.7,
+      "kv_kb_per_token": 32,
+      "gated": false,
+      "fallback": "run popper_upgrade.sif llama-anchor instead",
+      "vllm_args": [
+        "--default-chat-template-kwargs",
+        "{\"enable_thinking\": false}"
+      ],
+      "role": "answering",
+      "params_b": 4.66
+    },
+    "request_overrides": {
+      "set": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      }
+    }
+  },
+  {
+    "name": "qwen3.5-9b",
+    "backend": "vllm",
+    "served_model_id": "Qwen/Qwen3.5-9B",
+    "revision": "c202236235762e1c871ad0ccb60c8ee5ba337b9a",
+    "size_class": "small",
+    "environment": "cluster",
+    "port": 8001,
+    "default_temperature": null,
+    "min_disk_gb": 25,
+    "quantization": "none",
+    "dtype": "bfloat16",
+    "max_model_len": 8192,
+    "serving": {
+      "weights_gb": 18.0,
+      "kv_kb_per_token": 32,
+      "gated": false,
+      "fallback": "run popper_upgrade.sif llama-anchor instead",
+      "vllm_args": [
+        "--default-chat-template-kwargs",
+        "{\"enable_thinking\": false}"
+      ],
+      "role": "answering",
+      "params_b": 9.65
+    },
+    "request_overrides": {
+      "set": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      }
+    }
+  },
+  {
+    "name": "qwen3.5-27b",
+    "backend": "vllm",
+    "served_model_id": "Qwen/Qwen3.5-27B",
+    "revision": "81a287ca484a5e71148f5beb7f367bb5286d70f9",
+    "size_class": "large",
+    "environment": "cluster",
+    "port": 8001,
+    "default_temperature": null,
+    "min_disk_gb": 60,
+    "quantization": "none",
+    "dtype": "bfloat16",
+    "max_model_len": 8192,
+    "serving": {
+      "weights_gb": 51.8,
+      "kv_kb_per_token": 64,
+      "gated": false,
+      "fallback": "run popper_upgrade.sif llama-anchor instead",
+      "vllm_args": [
+        "--default-chat-template-kwargs",
+        "{\"enable_thinking\": false}"
+      ],
+      "role": "answering",
+      "params_b": 27.78
+    },
+    "request_overrides": {
+      "set": {
+        "chat_template_kwargs": {
+          "enable_thinking": false
+        }
+      }
+    }
+  },
+  {
     "name": "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",
     "backend": "vllm",
     "served_model_id": "nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16",

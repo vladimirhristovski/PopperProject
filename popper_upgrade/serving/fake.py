@@ -2,6 +2,7 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from popper_upgrade.answers.stub import stub_choice
 from popper_upgrade.serving.vllm import VllmServer
 
 ANSWER = "The fake serving backend has no analysis to offer."
@@ -26,13 +27,18 @@ class _FakeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         request = json.loads(self.rfile.read(length) or b"{}")
+        choice = (request.get("structured_outputs") or {}).get("choice")
+        content = ANSWER
+        if choice:
+            prompt = "\n".join(str(message.get("content")) for message in request.get("messages") or [])
+            content = stub_choice(request.get("model", "fake"), prompt, choice)
         self._send(
             {
                 "id": "fake-1",
                 "object": "chat.completion",
                 "model": request.get("model", "fake"),
                 "choices": [
-                    {"index": 0, "message": {"role": "assistant", "content": ANSWER}, "finish_reason": "stop"}
+                    {"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
                 ],
                 "usage": USAGE,
             }

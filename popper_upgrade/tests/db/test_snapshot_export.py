@@ -4,9 +4,11 @@ from pathlib import Path
 
 import pytest
 
-from popper_upgrade.db.registry_repo import RegistryRepository
+from popper_upgrade.db.registry_repo import RegistryRepository, prompt_hash
 from popper_upgrade.db.skills_repo import SkillRepository
 from popper_upgrade.db.snapshot import SnapshotSkillSource, export_snapshot
+from popper_upgrade.run import snapshot_prompt_resolver
+from popper_upgrade.skills.prompts import PROMPTS
 from popper_upgrade.skills.schema import Skill
 from popper_upgrade.tests.fakes import FakeEmbedder
 
@@ -72,7 +74,7 @@ def test_export_records_snapshot_row_and_registry(db, tmp_path):
     assert [d["skill_id"] for d in payload["decisions"]] == [kept]
     assert len(payload["models"]) == len(json.loads((SEED_DIR / "models.json").read_text(encoding="utf-8")))
     assert len(payload["hypothesis_sets"]["gender_v1"]) == 5
-    assert {d["name"] for d in payload["datasets"]} == {"winobias", "bbq", "stereoset"}
+    assert {d["name"] for d in payload["datasets"]} == {"winobias_answers", "bbq_answers", "stereoset_answers"}
     assert SnapshotSkillSource(path, embedder).registry["datasets"][0]["permutable_columns"]
 
 
@@ -87,3 +89,19 @@ def test_export_carries_launch_settings_of_models(db, tmp_path):
     assert models["Qwen/Qwen3.5-9B"]["dtype"] == "bfloat16"
     assert models["casperhansen/llama-3.3-70b-instruct-awq"]["dtype"] is None
     assert models["gpt-6-luna"]["request_overrides"]["set"] == {"model": "gpt-6-luna"}
+
+
+def test_export_registers_the_current_prompts_in_the_snapshot(db, tmp_path):
+    path = tmp_path / "snapshot.json"
+    _add(SkillRepository(db, FakeEmbedder()), "A", True)
+
+    export_snapshot(db, path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    source = SnapshotSkillSource(path, FakeEmbedder())
+
+    by_role = {
+        row["role"]: row for row in payload["prompt_versions"] if row["hash"] == prompt_hash(row["role"], row["text"])
+    }
+    for role, text in PROMPTS.items():
+        assert by_role[role]["text"] == text
+        assert snapshot_prompt_resolver(source)(role, text) == by_role[role]["id"]

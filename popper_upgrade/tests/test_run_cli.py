@@ -125,7 +125,7 @@ def test_arm_flags(session_class, agents, tmp_path, arm, skills, reviewer):
 def test_agents_use_the_run_model_and_port(session_class, agents, tmp_path):
     _run("skills_reviewer", tmp_path, learn=True)
 
-    expected = ("llama3.1:8b", {"port": 11435, "api_key": "EMPTY"})
+    expected = ("llama3.1:8b", {"port": 11435, "api_key": "EMPTY", "guided": False})
     assert agents["SkillCurator"] == [expected]
     assert agents["Reviewer"] == [expected]
     assert agents["SkillExtractor"] == [("llama3.1:8b", {"port": 11435, "api_key": "EMPTY", "guided": False})]
@@ -135,11 +135,11 @@ def test_agents_use_the_run_model_and_port(session_class, agents, tmp_path):
     ("model", "environment", "guided"),
     [(OLLAMA_MODEL, "laptop", False), (HOSTED_MODEL, "laptop", False), (VLLM_MODEL, "cluster", True)],
 )
-def test_extractor_is_guided_only_for_the_vllm_backend(session_class, agents, tmp_path, model, environment, guided):
+def test_agents_are_guided_only_for_the_vllm_backend(session_class, agents, tmp_path, model, environment, guided):
     run_module.run_hypotheses(
         model,
         HYPOTHESES[:1],
-        "skills",
+        "skills_reviewer",
         object(),
         FakeSink(),
         environment,
@@ -151,7 +151,8 @@ def test_extractor_is_guided_only_for_the_vllm_backend(session_class, agents, tm
 
     [(_, kwargs)] = agents["SkillExtractor"]
     assert kwargs["guided"] is guided
-    assert all("guided" not in kw for _, kw in agents["SkillCurator"] + agents["Reviewer"])
+    assert [kw["guided"] for _, kw in agents["SkillCurator"]] == [guided]
+    assert [kw["guided"] for _, kw in agents["Reviewer"]] == [guided]
 
 
 def test_unknown_arm_is_rejected(session_class, agents, tmp_path):

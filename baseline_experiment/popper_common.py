@@ -7,7 +7,7 @@ from config import ALPHA, DATA_DIR, MAX_TESTS, TIME_LIMIT
 
 
 def check_data():
-    required = ["winobias.csv", "bbq.csv", "stereoset.csv"]
+    required = ["items/winobias.jsonl", "items/bbq.jsonl", "items/stereoset.jsonl"]
     missing = [f for f in required if not os.path.exists(os.path.join(DATA_DIR, f))]
     os.makedirs(os.path.join(DATA_DIR, "bio_database"), exist_ok=True)
     return missing

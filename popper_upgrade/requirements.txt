@@ -16,3 +16,4 @@ torch==2.5.1
 transformers==4.51.3
 huggingface_hub[hf_xet]==0.30.0
 sentence-transformers==3.3.1
+statsmodels==0.14.6

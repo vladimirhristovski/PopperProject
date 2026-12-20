@@ -72,7 +72,7 @@ def run_config(**overrides):
         "max_retry": 1,
         "time_limit": 10,
         "domain": "social science",
-        "datasets": ["winobias"],
+        "datasets": ["winobias_answers"],
         "popper_version": "0.0.5",
         "git_sha": "abc",
         "pins_hash": "def",
@@ -108,8 +108,10 @@ class _FakePromptTemplate:
 
 def patch_chain(monkeypatch, module, output):
     chain = FakeChain(output)
+    options = chain.llm_options = []
 
-    def fake_llm(llm, port=None, api_key="EMPTY"):
+    def fake_llm(llm, port=None, api_key="EMPTY", **kwargs):
+        options.append(kwargs)
         return _FakeModel(chain)
 
     if hasattr(module, "get_llm"):
@@ -148,7 +150,7 @@ class FakeAgent:
 
 class FakeLoader:
     def __init__(self):
-        self.table_dict = {"df_winobias": pd.DataFrame({"gender": ["f", "m"], "score": [1.0, 2.0]})}
+        self.table_dict = {"df_winobias_answers": pd.DataFrame({"gender": ["f", "m"], "score": [1.0, 2.0]})}
 
 
 class FakePopper:
@@ -182,12 +184,16 @@ class FakeCurator:
         self._candidate_approved = candidate_approved
         self._candidate_error = candidate_error
         self.run_calls = []
+        self.skipped = []
         self.candidate_calls = []
 
-    def curate_for_run(self, skills, context, precedents):
+    def curate_for_run(self, skills, context, precedents, skip=frozenset()):
         self.run_calls.append((list(skills), context, precedents))
+        self.skipped.append(set(skip))
         decisions = []
         for skill in skills:
+            if skill.id in skip:
+                continue
             approved = skill.id not in self._rejected
             decisions.append(CuratorDecision(skill.id, approved, "run reason", dict.fromkeys(CRITERIA, approved)))
         return decisions
@@ -228,9 +234,33 @@ class FakeSink:
         self.experiments = []
         self.completed = set()
         self.completed_errors = []
+        self.learn_candidates = 0
+        self.learn_reviews = []
+        self.learn_reviewer_errors = 0
+        self.learn_unreviewed = 0
+        self.learn_curator_errors = 0
+        self.failed = {}
+        self.curation_rows = []
+        self.curation_queries = []
+
+    def curation_decisions(self, experiment_id, hypothesis):
+        self.curation_queries.append((experiment_id, hypothesis))
+        return list(self.curation_rows)
 
     def completed_run_errors(self, experiment_id):
         return list(self.completed_errors)
+
+    def failed_runs(self, experiment_id):
+        return dict(self.failed)
+
+    def learn_summary(self, experiment_id):
+        return {
+            "candidates": self.learn_candidates,
+            "reviews": list(self.learn_reviews),
+            "reviewer_errors": self.learn_reviewer_errors,
+            "unreviewed": self.learn_unreviewed,
+            "curator_errors": self.learn_curator_errors,
+        }
 
     def create_experiment(self, experiment):
         self.experiments.append(experiment)
@@ -334,7 +364,7 @@ HYPOTHESES = [{"id": f"h{i}", "text": f"hypothesis {i}", "split": "none"} for i 
 
 
 class FakeReviewer:
-    def review(self, main_hypothesis, proposal, prior_designs):
+    def review(self, main_hypothesis, proposal, prior_designs, data=None):
         return True, "ok"
 
 
@@ -354,7 +384,7 @@ def patch_agent_classes(monkeypatch, module):
     return created
 
 
-JOB_DATASETS = [{"name": "bbq", "permutable_columns": ["question"]}]
+JOB_DATASETS = [{"name": "bbq_answers", "permutable_columns": ["chosen_option"]}]
 
 
 def write_job(

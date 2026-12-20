@@ -1,5 +1,7 @@
 import json
 import os
+import shutil
+import socket
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -9,6 +11,8 @@ from huggingface_hub import snapshot_download
 HUB_TIMEOUT_S = 15
 DEFAULT_ENDPOINT = "https://huggingface.co"
 GB = 1024**3
+TOO_MANY_REQUESTS = 429
+SERVER_ERROR = 500
 SERVING_PATTERNS = ["*.safetensors", "*.json", "*.txt", "*.model", "*.tiktoken", "*.jinja", "*.py"]
 WEIGHT_INDEX = "model.safetensors.index.json"
 SINGLE_WEIGHTS = "model.safetensors"
@@ -16,7 +20,31 @@ CONFIG = "config.json"
 
 
 class DownloadError(Exception):
-    pass
+    def __init__(self, message, retryable=False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _transient(error):
+    import requests
+
+    network = (
+        ConnectionError,
+        TimeoutError,
+        socket.gaierror,
+        requests.exceptions.ConnectionError,
+        requests.exceptions.Timeout,
+    )
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if status is not None:
+            return status == TOO_MANY_REQUESTS or status >= SERVER_ERROR
+        if isinstance(error, network):
+            return True
+        error = error.__cause__ or error.__context__
+    return False
 
 
 def hf_home():
@@ -26,6 +54,13 @@ def hf_home():
 def _model_dir(model_id, home=None):
     root = Path(home) if home is not None else hf_home()
     return root / "hub" / f"models--{model_id.replace('/', '--')}"
+
+
+def delete_model(model_id, home=None):
+    path = _model_dir(model_id, home)
+    existed = path.exists()
+    shutil.rmtree(path, ignore_errors=True)
+    return existed
 
 
 def is_cached(model_id, revision=None, home=None):
@@ -88,7 +123,8 @@ def download_model(model_id, revision=None, say=print):
             return _model_dir(model_id)
         raise DownloadError(
             f"cannot reach Hugging Face at {hub_endpoint()} ({problem}); "
-            f"the server needs internet access to it, or {model_id} must already be in {hf_home()}"
+            f"the server needs internet access to it, or {model_id} must already be in {hf_home()}",
+            retryable=True,
         )
     say(f"Downloading {model_id} into {hf_home()} (files already there are skipped)...")
     try:
@@ -96,6 +132,6 @@ def download_model(model_id, revision=None, say=print):
             model_id, revision=revision, cache_dir=str(hf_home() / "hub"), allow_patterns=SERVING_PATTERNS
         )
     except Exception as e:
-        raise DownloadError(f"downloading {model_id} failed ({type(e).__name__}: {e})") from e
+        raise DownloadError(f"downloading {model_id} failed ({type(e).__name__}: {e})", retryable=_transient(e)) from e
     say(f"{model_id} is ready in {path}.")
     return Path(path)

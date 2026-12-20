@@ -33,7 +33,9 @@ class RecordingSession:
 def sessions(monkeypatch):
     cls = type("Session", (RecordingSession,), {"instances": []})
     monkeypatch.setattr(run_module, "RunSession", cls)
-    monkeypatch.setattr(run_module, "build_agents", lambda kwargs, skills, reviewer, extractor: (None, None, None))
+    monkeypatch.setattr(
+        run_module, "build_agents", lambda kwargs, skills, reviewer, extractor, guided=False: (None, None, None)
+    )
     return cls.instances
 
 

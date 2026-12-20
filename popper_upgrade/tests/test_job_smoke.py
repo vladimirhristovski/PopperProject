@@ -319,7 +319,9 @@ def test_smoke_with_a_real_backend_requires_completed_runs(smoke_env, monkeypatc
     assert _smoke(smoke_env) == 1
 
     out = capsys.readouterr().out
-    assert _verdicts(out) == ["SMOKE FAIL: merge"]
+    assert _verdicts(out) == ["SMOKE FAIL: run"]
+    assert "no completed run after 3 attempts each" in out
+    assert "the fake backend gave no analysis" in out
     assert "without completing them" not in out
 
 

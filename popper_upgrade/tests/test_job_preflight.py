@@ -171,11 +171,11 @@ def test_model_that_hides_token_usage_fails(healthy, silent, tmp_path):
 
 def test_missing_data_fails_before_the_model(healthy, answering, monkeypatch, tmp_path):
     _, popper_common = preflight.load_baseline()
-    monkeypatch.setattr(popper_common, "check_data", lambda: ["winobias.csv"])
+    monkeypatch.setattr(popper_common, "check_data", lambda: ["items/winobias.jsonl"])
 
     result = preflight.run_preflight(healthy, tmp_path / "work")
 
-    assert "winobias.csv" in _check(result, "data")["detail"]
+    assert "items/winobias.jsonl" in _check(result, "data")["detail"]
     assert answering == []
 
 

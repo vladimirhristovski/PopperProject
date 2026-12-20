@@ -10,9 +10,7 @@ def calls(monkeypatch):
     return seen
 
 
-@pytest.mark.parametrize(
-    ("module", "family_name"), [(run_llama, "llama"), (run_qwen, "qwen"), (run_nvidia, "nvidia")]
-)
+@pytest.mark.parametrize(("module", "family_name"), [(run_llama, "llama"), (run_qwen, "qwen"), (run_nvidia, "nvidia")])
 @pytest.mark.parametrize("size", ["small", "large"])
 def test_family_and_size_map_to_the_job(calls, module, family_name, size):
     assert module.main(["--size", size]) == 0

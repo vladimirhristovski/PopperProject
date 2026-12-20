@@ -6,9 +6,9 @@ from popper_upgrade.skills.context import describe_datasets
 def test_describe_datasets_strips_prefix():
     frame = pd.DataFrame({"gender": ["f", "m"], "score": [1.5, 2.5]})
 
-    [schema] = describe_datasets({"df_winobias": frame})
+    [schema] = describe_datasets({"df_winobias_answers": frame})
 
-    assert schema.name == "winobias"
+    assert schema.name == "winobias_answers"
     assert schema.columns == [("gender", "object"), ("score", "float64")]
     assert schema.n_rows == 2
 

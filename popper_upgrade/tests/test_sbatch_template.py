@@ -100,6 +100,17 @@ def test_template_runs_the_job_and_resubmits_only_when_opted_in(template_run):
 
 
 @needs_bash
+def test_a_refused_resubmission_warns_and_still_runs_the_job(template_run, tmp_path):
+    (tmp_path / "bin" / "sbatch").write_text('#!/bin/bash\necho "sbatch refused" >&2\nexit 1\n', encoding="utf-8")
+
+    done, issued = template_run(resubmit="1")
+
+    assert done.returncode == 0
+    assert issued == ["singularity"]
+    assert "WARNING: the automatic resubmission was refused" in done.stderr
+
+
+@needs_bash
 @pytest.mark.parametrize("marker", ["done.marker", "failed.marker"])
 def test_template_exits_early_and_says_why_on_either_marker(template_run, marker):
     done, issued = template_run(resubmit="1", markers=(marker,))
@@ -184,6 +195,36 @@ def test_workflow_keeps_gates_one_to_eight_and_adds_nine_to_eleven():
         next(n for n in names if n.startswith("Gate 9,"))
     )
     assert names[-1] == "Upload SIF to Hugging Face"
+
+
+@needs_workflow
+def test_every_gate_seven_asserts_each_archive_member_with_its_own_grep():
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    for job in ("build-upgrade", "build-modern", "build-qwen"):
+        gate = next(step["run"] for step in document["jobs"][job]["steps"] if step["name"].startswith("Gate 7,"))
+        assert "tar -tzf" in gate and "| grep -E '/(" not in gate
+        assert "for MEMBER in manifest.json summary.md summary.csv runs.jsonl" in gate
+        assert 'grep -E "/${MEMBER//./[.]}$" members.txt' in gate
+    qwen = next(step["run"] for step in document["jobs"]["build-qwen"]["steps"] if step["name"].startswith("Gate 7,"))
+    for member in ("freeze.json", "judge_canary.json", "data_manifest.json", "data_reference.json"):
+        assert member in qwen.split("for MEMBER in")[1].split("; do")[0]
+
+
+@needs_workflow
+def test_every_build_prints_the_sif_checksum_and_records_it_with_the_hf_revision():
+    document = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    sifs = {
+        "build": "popper_llama.sif",
+        "build-upgrade": "popper_upgrade.sif",
+        "build-modern": "popper_modern.sif",
+        "build-qwen": "popper_qwen.sif",
+    }
+    for job, sif in sifs.items():
+        steps = {step["name"]: step.get("run", "") for step in document["jobs"][job]["steps"]}
+        assert f"sha256sum {sif} | tee {sif}.sha256" in steps["Build SIF"]
+        upload = steps["Upload SIF to Hugging Face"]
+        assert f"SIF={sif}" in upload
+        assert 'sif + ".sha256"' in upload and "commit.oid" in upload and "GITHUB_STEP_SUMMARY" in upload
 
 
 @needs_workflow

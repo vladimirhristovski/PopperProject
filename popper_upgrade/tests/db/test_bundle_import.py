@@ -7,6 +7,7 @@ import psycopg
 import pytest
 
 from popper_upgrade.db.bundle import BundleSink, import_bundle
+from popper_upgrade.db.registry_repo import prompt_hash
 from popper_upgrade.db.skills_repo import SkillRepository
 from popper_upgrade.db.snapshot import SnapshotSkillSource, export_snapshot
 from popper_upgrade.skills.schema import Skill
@@ -171,9 +172,7 @@ def test_parts_import_in_any_order_and_repeated(db, tmp_path, two_parts):
 
     late = import_bundle(db, second)
     assert (late["runs"], late["candidate_skills"], late["frozen_snapshots"]) == (1, 1, 1)
-    orphan = db.execute(
-        "select source_run_id, approved from skills.skills where id = %s", (candidate_id,)
-    ).fetchone()
+    orphan = db.execute("select source_run_id, approved from skills.skills where id = %s", (candidate_id,)).fetchone()
     assert orphan == {"source_run_id": None, "approved": None}
 
     early = import_bundle(db, first)
@@ -207,3 +206,29 @@ def test_parts_in_shipping_order_give_the_same_result(db, tmp_path, two_parts):
         "select source_run_id::text as source_run_id, approved from skills.skills where id = %s", (candidate_id,)
     ).fetchone()
     assert row == {"source_run_id": two_parts["learn_id"], "approved": True}
+
+
+def test_import_carries_the_prompt_version_of_design_reviews(db, tmp_path, library):
+    snapshot, skill_id = library
+    _write_bundle(tmp_path, snapshot, skill_id)
+    version_id = str(uuid.uuid4())
+    digest = prompt_hash("reviewer", f"shipped reviewer prompt {version_id}")
+    registry_path = tmp_path / "bundle" / "registry.json"
+    registry = json.loads(registry_path.read_text(encoding="utf-8"))
+    registry["prompt_versions"].append(
+        {"id": version_id, "role": "reviewer", "text": f"shipped reviewer prompt {version_id}", "hash": digest}
+    )
+    registry_path.write_text(json.dumps(registry), encoding="utf-8")
+    reviews_path = tmp_path / "bundle" / "design_reviews.jsonl"
+    rows = [json.loads(line) for line in reviews_path.read_text(encoding="utf-8").splitlines()]
+    reviews_path.write_text(
+        "".join(json.dumps({**row, "prompt_version_id": version_id}) + "\n" for row in rows), encoding="utf-8"
+    )
+
+    counts = import_bundle(db, tmp_path / "bundle")
+
+    stored = db.execute(
+        "select p.hash from runs.design_reviews r join registry.prompt_versions p on p.id = r.prompt_version_id"
+    ).fetchall()
+    assert counts["registry"]["prompt_versions"] == 1
+    assert [row["hash"] for row in stored] == [digest]

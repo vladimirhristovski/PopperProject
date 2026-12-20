@@ -16,7 +16,7 @@ import numpy as np
 
 from popper_upgrade.db.audit import log_event
 from popper_upgrade.db.registry_repo import JSON_FIELDS, MODEL_FIELDS, model_values
-from popper_upgrade.db.rows import apply_entry_decision, insert_row, run_key
+from popper_upgrade.db.rows import apply_entry_decision, failed_run_errors, insert_row, run_key
 
 EXPERIMENTS = "experiments.jsonl"
 RUNS = "runs.jsonl"
@@ -42,8 +42,9 @@ def _read_lines(path):
 
 
 class BundleSink:
-    def __init__(self, directory, snapshot, git_sha=None, dedup_threshold=0.95):
+    def __init__(self, directory, snapshot, git_sha=None, dedup_threshold=0.95, peers=()):
         self._dir = Path(directory)
+        self._peers = [Path(peer) for peer in peers]
         self._dir.mkdir(parents=True, exist_ok=True)
         self._snapshot = snapshot
         self._dedup_threshold = dedup_threshold
@@ -85,25 +86,69 @@ class BundleSink:
             self._append(EXPERIMENTS, {"created_at": _now(), **experiment})
         return experiment["id"]
 
-    def completed_runs(self, experiment_id):
+    def _merged_runs(self):
         runs = {}
         for row in _read_lines(self._dir / RUNS):
             runs[row["id"]] = {**runs.get(row["id"], {}), **row}
+        return runs
+
+    def completed_runs(self, experiment_id):
         return {
             run_key(row)
-            for row in runs.values()
+            for row in self._merged_runs().values()
             if row.get("experiment_id") == experiment_id and row.get("status") == "completed"
         }
 
     def completed_run_errors(self, experiment_id):
-        runs = {}
-        for row in _read_lines(self._dir / RUNS):
-            runs[row["id"]] = {**runs.get(row["id"], {}), **row}
         return [
             row.get("error")
-            for row in runs.values()
+            for row in self._merged_runs().values()
             if row.get("experiment_id") == experiment_id and row.get("status") == "completed"
         ]
+
+    def failed_runs(self, experiment_id):
+        return failed_run_errors(
+            [row for row in self._merged_runs().values() if row.get("experiment_id") == experiment_id]
+        )
+
+    def curation_decisions(self, experiment_id, hypothesis):
+        found = []
+        for directory in [self._dir, *self._peers]:
+            runs = {}
+            for row in _read_lines(directory / RUNS):
+                runs[row["id"]] = {**runs.get(row["id"], {}), **row}
+            matching = {
+                run_id
+                for run_id, row in runs.items()
+                if row.get("experiment_id") == experiment_id and row.get("hypothesis") == hypothesis
+            }
+            found.extend(
+                row
+                for row in _read_lines(directory / SKILL_DECISIONS)
+                if row.get("trigger") == "pre_run" and row.get("decider") == "curator" and row.get("run_id") in matching
+            )
+        found.sort(key=lambda row: row.get("created_at", ""))
+        return [{key: row[key] for key in ("skill_id", "verdict", "reason")} for row in found]
+
+    def learn_summary(self, experiment_id):
+        done = {
+            run_id: row
+            for run_id, row in self._merged_runs().items()
+            if row.get("experiment_id") == experiment_id and row.get("status") == "completed"
+        }
+        return {
+            "candidates": sum(
+                1 for row in _read_lines(self._dir / CANDIDATE_SKILLS) if row.get("source_run_id") in done
+            ),
+            "reviews": [
+                {"attempt": row["attempt"], "approved": row["approved"]}
+                for row in _read_lines(self._dir / DESIGN_REVIEWS)
+                if row["run_id"] in done
+            ],
+            "reviewer_errors": sum(row.get("reviewer_errors") or 0 for row in done.values()),
+            "unreviewed": sum(row.get("reviewer_unreviewed") or 0 for row in done.values()),
+            "curator_errors": sum(row.get("curator_errors") or 0 for row in done.values()),
+        }
 
     def create_run(self, config):
         row = {"status": "running", "environment": "cluster", "created_at": _now(), **config}
@@ -457,7 +502,7 @@ def _remap(row, column, mapping):
     return row if value is None else {**row, column: mapping.get(value, value)}
 
 
-def _ensure_registry(conn, directory, runs, decisions):
+def _ensure_registry(conn, directory, runs, decisions, reviews):
     shipped = _shipped_registry(directory)
     counts = dict.fromkeys(("models", "hypotheses", "datasets", "prompt_versions", "library_snapshots"), 0)
     snapshot_ids = sorted({row["library_snapshot_id"] for row in runs.values() if row.get("library_snapshot_id")})
@@ -475,7 +520,7 @@ def _ensure_registry(conn, directory, runs, decisions):
         if row.get("hypothesis_id") and row["hypothesis_id"] not in hypothesis_map:
             hypothesis_map[row["hypothesis_id"]], added = _hypothesis_id(conn, row["hypothesis_id"], hypotheses_by_id)
             counts["hypotheses"] += added
-    for row in decisions:
+    for row in [*decisions, *reviews]:
         if row.get("prompt_version_id") and row["prompt_version_id"] not in version_map:
             version_map[row["prompt_version_id"]], added = _prompt_version_id(
                 conn, row["prompt_version_id"], versions_by_id
@@ -488,7 +533,8 @@ def _ensure_registry(conn, directory, runs, decisions):
         for run_id, row in runs.items()
     }
     remapped_decisions = [_remap(row, "prompt_version_id", version_map) for row in decisions]
-    return remapped_runs, remapped_decisions, {key: value for key, value in counts.items() if value}
+    remapped_reviews = [_remap(row, "prompt_version_id", version_map) for row in reviews]
+    return remapped_runs, remapped_decisions, remapped_reviews, {key: value for key, value in counts.items() if value}
 
 
 def _relocate_trajectory(row, directory, trajectory_dir):
@@ -520,15 +566,15 @@ def _import_directory(conn, directory, trajectory_dir=None):
         if frozen is not None:
             counts["frozen_snapshots"] = frozen
         decisions = _read_lines(directory / SKILL_DECISIONS)
-        runs, decisions, registry_counts = _ensure_registry(conn, directory, runs, decisions)
+        reviews = _read_lines(directory / DESIGN_REVIEWS)
+        runs, decisions, reviews, registry_counts = _ensure_registry(conn, directory, runs, decisions, reviews)
         if registry_counts:
             counts["registry"] = registry_counts
         counts["runs"] = sum(insert_row(conn, "runs.runs", row) for row in runs.values())
-        for name, table, key in (
-            (RUN_SKILLS, "runs.run_skills", "run_skills"),
-            (DESIGN_REVIEWS, "runs.design_reviews", "design_reviews"),
-        ):
-            counts[key] = sum(insert_row(conn, table, row) for row in _read_lines(directory / name))
+        counts["run_skills"] = sum(
+            insert_row(conn, "runs.run_skills", row) for row in _read_lines(directory / RUN_SKILLS)
+        )
+        counts["design_reviews"] = sum(insert_row(conn, "runs.design_reviews", row) for row in reviews)
         counts["skill_decisions"] = sum(_insert_decision(conn, row) for row in decisions)
         log_event(conn, None, "bundle_import", "bundle", manifest["snapshot_id"], after=counts)
     return counts

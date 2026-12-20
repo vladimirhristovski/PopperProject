@@ -3,6 +3,7 @@ import os
 import sys
 from pathlib import Path
 
+from popper_upgrade.answers.items import default_generated_dir
 from popper_upgrade.db.registry_repo import RegistryRepository, prompt_hash
 from popper_upgrade.db.runs_repo import RunRepository
 from popper_upgrade.db.skills_repo import SkillRepository
@@ -33,7 +34,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def default_data_dir():
-    return os.environ.get("POPPER_DATA_DIR", str(REPO_ROOT / "data"))
+    return str(default_generated_dir())
 
 
 def default_trajectory_dir():
@@ -64,8 +65,8 @@ def uses_guided_extraction(model):
 def build_agents(popper_kwargs, skills_enabled, reviewer_enabled, needs_extractor, guided_extraction=False):
     agent_kwargs = {"port": popper_kwargs.get("server_port"), "api_key": popper_kwargs.get("api_key", "EMPTY")}
     llm = popper_kwargs["llm"]
-    curator = SkillCurator(llm, **agent_kwargs) if skills_enabled else None
-    reviewer = Reviewer(llm, **agent_kwargs) if reviewer_enabled else None
+    curator = SkillCurator(llm, guided=guided_extraction, **agent_kwargs) if skills_enabled else None
+    reviewer = Reviewer(llm, guided=guided_extraction, **agent_kwargs) if reviewer_enabled else None
     extractor = (
         SkillExtractor(llm, guided=guided_extraction, **agent_kwargs) if skills_enabled and needs_extractor else None
     )

@@ -1,6 +1,8 @@
 import hashlib
 from dataclasses import dataclass
 
+ERROR_REASON_PREFIX = "curator error: "
+
 
 @dataclass
 class Skill:

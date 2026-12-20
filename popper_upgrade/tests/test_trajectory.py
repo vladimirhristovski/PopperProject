@@ -65,9 +65,7 @@ def test_trajectory_is_detached_from_agent():
 
 
 def test_trajectory_dict_round_trip():
-    traj = Trajectory.from_popper(
-        _FakePopper(), {"parsed_result": {"conclusion": True}, "last_message": "done"}
-    )
+    traj = Trajectory.from_popper(_FakePopper(), {"parsed_result": {"conclusion": True}, "last_message": "done"})
 
     restored = Trajectory.from_dict(traj.to_dict())
 

@@ -10,6 +10,7 @@ import popper_upgrade.models as models_module
 import popper_upgrade.run as run_module
 import popper_upgrade.runner as runner_module
 from cluster import common
+from popper_upgrade.answers.items import default_generated_dir
 from popper_upgrade.tests.fakes import (
     HOSTED_MODEL,
     HYPOTHESES,
@@ -183,7 +184,7 @@ def test_uses_baseline_parameters(env):
         "use_react_agent": True,
     }
     assert env.popper.configured == [expected] * 5
-    assert env.popper.registered == [(config.DATA_DIR, "custom")] * 5
+    assert env.popper.registered == [(str(default_generated_dir()), "custom")] * 5
     assert len(env.popper.init_kwargs) == 5
     assert env.popper.init_kwargs[0] == {
         "llm": VLLM_MODEL["name"],
@@ -229,7 +230,7 @@ def test_unknown_model_returns_1(env):
 
 
 def test_missing_data_returns_1(env, monkeypatch):
-    monkeypatch.setattr(common.load_baseline()[1], "check_data", lambda: ["winobias.csv"])
+    monkeypatch.setattr(common.load_baseline()[1], "check_data", lambda: ["items/winobias.jsonl"])
 
     assert common.run_model(VLLM_MODEL["name"], env.snapshot, env.bundle) == 1
     assert env.server.instances == []
@@ -257,6 +258,17 @@ def test_experiment_job_exits_with_a_distinct_code_when_the_server_died(env, mon
 
     assert code == 4
     assert "no longer responding" in capsys.readouterr().out
+
+
+def test_experiment_job_passes_the_learning_stops_through_and_defaults_them_on(env, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(common, "run_experiment", lambda *args, **kwargs: seen.update(kwargs))
+
+    common.run_experiment_job("spec.json", VLLM_MODEL["name"], env.snapshot, env.bundle)
+    assert seen["learning_stops"] is True
+
+    common.run_experiment_job("spec.json", VLLM_MODEL["name"], env.snapshot, env.bundle, learning_stops=False)
+    assert seen["learning_stops"] is False
 
 
 def test_experiment_job_passes_parallel_through(env, monkeypatch):

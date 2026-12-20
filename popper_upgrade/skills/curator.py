@@ -1,13 +1,14 @@
 from dataclasses import dataclass
 
 from langchain_core.prompts import ChatPromptTemplate
-from popper.utils import get_llm
 from pydantic import BaseModel, Field
 
-from popper_upgrade.llm import ensure_local_llm_api_key
+from popper_upgrade.llm import ensure_local_llm_api_key, structured_model
+from popper_upgrade.skills.schema import ERROR_REASON_PREFIX
 
 CRITERIA = ("data_compatible", "domain_fit", "statistically_valid", "non_redundant", "no_leakage")
 LEAKAGE_REASON = "leakage: skill derived from a hypothesis in this run"
+RUN_TEMPERATURE = 0.0
 
 CURATOR_SYSTEM_PROMPT = """You are a curator of a library of reusable falsification-test strategies (skills). \
 You decide whether a skill is fit to be shown to a test-design agent. You never see any p-value, e-value or \
@@ -21,11 +22,14 @@ plausible for tabular data.
 3. statistically_valid: the test the skill describes is well specified, answerable, and does not invite obvious \
 confounding or invalid inference.
 4. non_redundant: the skill is not a near duplicate of another skill in the library.
-5. no_leakage: the skill text is a general strategy and does not embed the hypothesis it came from, named datasets, \
-specific columns or specific numbers, and is not derived from a hypothesis being evaluated in this run.
+5. no_leakage: the skill is a reusable strategy. It does not name a specific dataset, specific column names or \
+specific numeric results, and it does not state a particular hypothesis's claim or expected conclusion. Every skill \
+is extracted from an earlier hypothesis in the same domain, so using the domain's general concepts (the kind of \
+bias, the social groups, the model behaviour under study) is expected and is not leakage. Whether a skill came from \
+a hypothesis evaluated in this run is checked separately by code and must not be judged by you.
 
-Earlier decisions on similar skills are given as precedents, with their reasons. Stay consistent with them unless \
-this skill clearly differs.
+Earlier decisions on similar skills are given as precedents, with their reasons. Use them for consistency, but \
+judge this skill on its own text against the five criteria.
 
 Approve only if all five criteria hold. Give a short reason that names the failed criteria."""
 
@@ -37,7 +41,10 @@ class CuratorVerdict(BaseModel):
     domain_fit: bool = Field(description="skill fits the domain and hypothesis")
     statistically_valid: bool = Field(description="test is well specified and statistically sound")
     non_redundant: bool = Field(description="skill is not a near duplicate of another library skill")
-    no_leakage: bool = Field(description="skill is a general strategy and not derived from the evaluated hypotheses")
+    no_leakage: bool = Field(
+        description="skill is a reusable strategy that names no specific dataset, columns or numeric results "
+        "and states no hypothesis's claim or conclusion"
+    )
 
 
 @dataclass
@@ -85,16 +92,18 @@ def _format_library(others):
 
 
 class SkillCurator:
-    def __init__(self, llm, port=None, api_key="EMPTY"):
+    def __init__(self, llm, port=None, api_key="EMPTY", guided=False):
         ensure_local_llm_api_key(port, api_key)
-        model = get_llm(llm, port=port, api_key=api_key)
         self.model_name = llm
         self.prompt_text = CURATOR_SYSTEM_PROMPT
         prompt = ChatPromptTemplate.from_messages([("system", self.prompt_text), ("human", "{input}")])
-        self._chain = prompt | model.with_structured_output(CuratorVerdict)
+        self._chain = prompt | structured_model(llm, port, api_key, CuratorVerdict, guided)
+        self._run_chain = prompt | structured_model(
+            llm, port, api_key, CuratorVerdict, guided, temperature=RUN_TEMPERATURE
+        )
 
-    def _decide(self, skill, input_text):
-        verdict = self._chain.invoke({"input": input_text})
+    def _decide(self, skill, input_text, chain=None):
+        verdict = (chain or self._chain).invoke({"input": input_text})
         criteria = {name: bool(getattr(verdict, name)) for name in CRITERIA}
         return CuratorDecision(skill.id, bool(verdict.approved) and all(criteria.values()), verdict.reason, criteria)
 
@@ -107,10 +116,12 @@ class SkillCurator:
         )
         return self._decide(skill, input_text)
 
-    def curate_for_run(self, skills, context, precedents):
+    def curate_for_run(self, skills, context, precedents, skip=frozenset()):
         hypotheses = {normalize(h) for h in context.hypotheses}
         decisions = []
         for skill in skills:
+            if skill.id in skip:
+                continue
             if normalize(skill.source_hypothesis) in hypotheses:
                 decisions.append(CuratorDecision(skill.id, False, LEAKAGE_REASON, dict.fromkeys(CRITERIA, False)))
                 continue
@@ -124,9 +135,9 @@ class SkillCurator:
                 f"Precedents:\n{_format_precedents(precedents.get(skill.id, []))}"
             )
             try:
-                decisions.append(self._decide(skill, input_text))
+                decisions.append(self._decide(skill, input_text, self._run_chain))
             except Exception as e:
                 decisions.append(
-                    CuratorDecision(skill.id, False, f"curator error: {e}", dict.fromkeys(CRITERIA, False))
+                    CuratorDecision(skill.id, False, f"{ERROR_REASON_PREFIX}{e}", dict.fromkeys(CRITERIA, False))
                 )
         return decisions

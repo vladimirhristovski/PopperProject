@@ -110,9 +110,7 @@ def test_serving_for_names_the_chosen_ports(row, monkeypatch, capsys):
         pass
 
     lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("Serving ports")]
-    assert lines == [
-        f"Serving ports: vLLM {row['port'] - 1}, usage proxy {row['port']}, stock proxy {row['port'] + 1}"
-    ]
+    assert lines == [f"Serving ports: vLLM {row['port'] - 1}, usage proxy {row['port']}, stock proxy {row['port'] + 1}"]
 
 
 def test_a_lost_bind_race_retries_once_with_a_new_block(row, held, monkeypatch):

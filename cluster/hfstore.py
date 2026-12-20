@@ -16,7 +16,7 @@ DEFAULT_REPO = "vladimirhristovski/popper-qwen-results"
 LEDGER = "hf_uploaded.json"
 REPO_ENV = "POPPER_HF_REPO"
 SUFFIX = ".tar.gz"
-KINDS = ("parts", "archives", "learn")
+KINDS = ("parts", "archives", "learn", "data", "diagnostics")
 REPO_TYPE = "dataset"
 MAX_BACKOFF_S = 600
 CLOSE_JOIN_S = 5
@@ -26,6 +26,8 @@ PROBE_TIMEOUT_S = 60
 REQUIRE_HF_ENV = "POPPER_REQUIRE_HF"
 LEARN_FILE = f"learn{SUFFIX}"
 RESULTS_PATTERN = f"popper_results_*{SUFFIX}"
+DATA_PATTERN = f"popper_data_*{SUFFIX}"
+DIAGNOSTICS_PATTERN = f"popper_diagnostics_*{SUFFIX}"
 FREEZE_FILE = "freeze.json"
 TOO_MANY_REQUESTS = 429
 AUTH_STATUSES = (401, 403)
@@ -234,6 +236,10 @@ class HfStore:
             self.enqueue("learn", "learn", learn)
         for path in sorted(self.workdir.glob(RESULTS_PATTERN)):
             self.enqueue("archives", path.name.removesuffix(SUFFIX), path)
+        for path in sorted(self.workdir.glob(DATA_PATTERN)):
+            self.enqueue("data", path.name.removesuffix(SUFFIX), path)
+        for path in sorted(self.workdir.glob(DIAGNOSTICS_PATTERN)):
+            self.enqueue("diagnostics", path.name.removesuffix(SUFFIX), path)
 
     def _drain(self):
         while True:
@@ -355,6 +361,16 @@ class HfStore:
             if path is not None:
                 pulled.append(path)
         return pulled
+
+    def pull_data(self, dest):
+        if not self.enabled:
+            return []
+        files = self._list()
+        if files is None:
+            return []
+        prefix = f"{self.namespace}/data/"
+        paths = (self._download(remote, dest) for remote in sorted(files) if remote.startswith(prefix))
+        return [path for path in paths if path is not None]
 
     def pull_learn(self, dest):
         if not self.enabled:

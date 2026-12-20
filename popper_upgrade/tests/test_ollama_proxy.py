@@ -52,9 +52,7 @@ def test_reencodes_string_arguments(make_proxy):
 
 
 def test_undecodable_arguments_are_left_alone(make_proxy):
-    body = json.dumps(
-        {"choices": [{"message": {"tool_calls": [{"function": {"arguments": "not json"}}]}}]}
-    ).encode()
+    body = json.dumps({"choices": [{"message": {"tool_calls": [{"function": {"arguments": "not json"}}]}}]}).encode()
     _, proxy, _ = make_proxy(body)
 
     returned = json.loads(post_chat(proxy.port, {"messages": []}))

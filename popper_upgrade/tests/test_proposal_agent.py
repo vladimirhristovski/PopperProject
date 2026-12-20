@@ -172,3 +172,34 @@ def test_injection_log_rounds():
         {"round": 1, "skill_id": "s1", "similarity": 0.7},
         {"round": 2, "skill_id": "s1", "similarity": 0.7},
     ]
+
+
+def test_gate_retries_do_not_inflate_the_injection_log():
+    real = _FakeRealAgent()
+    store = _FakeStore([_skill("s1")], {"s1": 0.7})
+    agent = SkillAugmentedProposalAgent(real, store, {"s1"})
+
+    agent.go("H", "base", {})
+    agent.mark_retry()
+    agent.go("H", "base with feedback", {})
+    agent.mark_retry()
+    agent.go("H", "base with more feedback", {})
+    agent.go("H", "base", {})
+
+    assert agent.injection_log == [
+        {"round": 1, "skill_id": "s1", "similarity": 0.7},
+        {"round": 2, "skill_id": "s1", "similarity": 0.7},
+    ]
+    assert len(real.calls) == 4
+    assert "Suggested test" in real.calls[2][1]
+
+
+def test_retry_mark_applies_to_one_call_only():
+    store = _FakeStore([_skill("s1")], {"s1": 0.7})
+    agent = SkillAugmentedProposalAgent(_FakeRealAgent(), store, {"s1"})
+
+    agent.mark_retry()
+    agent.go("H", "base", {})
+    agent.go("H", "base", {})
+
+    assert [entry["round"] for entry in agent.injection_log] == [1]

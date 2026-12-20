@@ -67,26 +67,107 @@ def test_power_and_accuracy():
     assert (accuracy["n"], accuracy["k"]) == (4, 2)
 
 
-def test_cost_per_correct():
+def test_accuracy_and_power_ignore_runs_without_a_boolean_answer():
     runs = [
-        _run(res=True, answer=True, tokens_in=100, tokens_out=50, n_tests=2, wall_time_s=10.0),
-        _run(res=False, answer=True, tokens_in=300, tokens_out=50, n_tests=4, wall_time_s=20.0),
-        _run(res=None, status="error", answer=True, tokens_in=999, tokens_out=999),
+        _run(res=True, answer=True, id="a"),
+        _run(res=True, answer=None, id="b"),
+        _run(res=False, answer=None, id="c"),
+        _run(res=False, answer=False, id="d", permuted=True),
+    ]
+
+    accuracy = metrics.accuracy(runs)
+
+    assert (accuracy["n"], accuracy["k"]) == (2, 2)
+    assert metrics.power(runs)["n"] == 1
+
+
+def test_cost_summaries_and_n_tests_distribution():
+    runs = [
+        _run(res=True, answer=True, id="a", tokens_in=100, tokens_out=50, n_tests=2, wall_time_s=10.0, cost_usd=0.5),
+        _run(res=False, answer=True, id="b", tokens_in=300, tokens_out=50, n_tests=4, wall_time_s=20.0, cost_usd=1.5),
+        _run(res=True, answer=True, id="c", n_tests=2),
+        _run(res=None, status="error", answer=True, id="d", tokens_in=999, tokens_out=999, n_tests=9),
     ]
 
     cost = metrics.cost(runs)
 
-    assert cost["cost_per_correct"] == 500
+    assert "cost_per_correct" not in cost
     assert cost["tokens_in"] == {"mean": 200, "median": 200}
-    assert cost["n_tests"]["mean"] == 3
+    assert cost["n_tests"]["mean"] == pytest.approx(8 / 3)
     assert cost["wall_time_s"]["median"] == 15
+    assert cost["cost_usd"]["mean"] == 1.0
+    assert cost["n_tests_dist"] == {"2": 2, "4": 1}
 
 
-def test_cost_without_tokens_or_correct_answers():
-    assert metrics.cost([_run(res=True, answer=True)])["cost_per_correct"] is None
-    wrong = [_run(res=False, answer=True, tokens_in=1, tokens_out=1)]
-    assert metrics.cost(wrong)["cost_per_correct"] is None
+def test_cost_without_runs():
     assert metrics.cost([])["tokens_in"] == {"mean": None, "median": None}
+    assert metrics.cost([])["n_tests_dist"] == {}
+
+
+def _keyed(id, status, replicate=0, **extra):
+    return {
+        "id": id,
+        "status": status,
+        "model_name": "m",
+        "arm": "a",
+        "task": "t",
+        "hypothesis": "h",
+        "replicate": replicate,
+        "permuted": False,
+        **extra,
+    }
+
+
+def test_final_runs_keeps_one_run_per_key_and_prefers_completed():
+    runs = [
+        _keyed("e1", "error"),
+        _keyed("e2", "error"),
+        _keyed("c1", "completed"),
+        _keyed("e3", "error"),
+        _keyed("c2", "completed"),
+        _keyed("lost", "error", replicate=1),
+        _keyed("e4", "error", replicate=2),
+        _keyed("e5", "error", replicate=2),
+    ]
+
+    finals = metrics.final_runs(runs)
+
+    assert sorted(run["id"] for run in finals) == ["c2", "e5", "lost"]
+
+
+def test_final_runs_without_a_key_dedupes_by_id():
+    runs = [{"id": "a", "status": "error"}, {"id": "b", "status": "completed"}]
+
+    assert [run["id"] for run in metrics.final_runs(runs)] == ["a", "b"]
+
+
+def test_attempts_count_every_try_and_its_spend():
+    runs = [
+        _keyed("e1", "error", tokens_in=10, tokens_out=5, cost_usd=0.1),
+        _keyed("c1", "completed", tokens_in=20, tokens_out=5),
+    ]
+
+    assert metrics.attempts(runs) == {
+        "n_attempts": 2,
+        "errored_attempts": 1,
+        "tokens_in": 30,
+        "tokens_out": 10,
+        "cost_usd": 0.1,
+    }
+    assert metrics.attempts([])["tokens_in"] is None
+
+
+def test_truncation_reads_length_counts_defensively():
+    runs = [
+        _run(id="a"),
+        _run(id="b", n_length=2),
+        _run(id="c", finish_reasons={"stop": 5, "length": 1}),
+        _run(id="d", finish_reasons={"stop": 3}),
+        _run(id="e", status="error", n_length=7),
+    ]
+
+    assert metrics.truncation(runs) == {"runs_truncated": 2, "length_finishes": 3}
+    assert metrics.truncation([]) == {"runs_truncated": 0, "length_finishes": 0}
 
 
 def _verdicts(verdicts):
@@ -150,3 +231,74 @@ def test_skill_usage():
     assert usage == {"n_runs": 4, "injections_per_run": 0.75, "share_with_injection": 0.5}
     assert metrics.skill_usage([], [])["injections_per_run"] is None
     assert metrics.skill_usage(rows)["n_runs"] == 2
+
+
+def test_zero_test_runs_are_counted_and_the_sensitivity_leaves_them_out():
+    runs = [
+        _run(res=False, permuted=True, answer=False, n_tests=0),
+        _run(res=True, permuted=True, answer=False, n_tests=3),
+        _run(res=False, answer=True, n_tests=0),
+        _run(res=True, answer=True, n_tests=2),
+        _run(res=True, answer=True, n_tests=None),
+        _run(res=None, status="error", answer=True, n_tests=0),
+    ]
+
+    result = metrics.zero_tests(runs)
+
+    assert result["n"] == 2
+    assert (result["type1"]["n"], result["type1"]["k"]) == (1, 1)
+    assert (result["power"]["n"], result["power"]["k"]) == (2, 2)
+    assert (result["accuracy"]["n"], result["accuracy"]["k"]) == (3, 2)
+    assert metrics.type1(runs)["n"] == 2
+    assert metrics.power(runs)["n"] == 3
+
+
+def test_zero_tests_without_runs():
+    result = metrics.zero_tests([])
+
+    assert result["n"] == 0
+    assert result["type1"]["rate"] is None
+
+
+def test_reviewer_stats_report_errors_and_the_unreviewed_fraction():
+    runs = [
+        {"id": "a", "reviewer_errors": 3, "reviewer_unreviewed": 1},
+        {"id": "b", "reviewer_errors": 0, "reviewer_unreviewed": 0},
+        {"id": "c"},
+    ]
+    reviews = [
+        {"run_id": "a", "round": 1, "attempt": 1, "approved": True, "overridden": False},
+        {"run_id": "b", "round": 1, "attempt": 1, "approved": True, "overridden": False},
+        {"run_id": "b", "round": 2, "attempt": 1, "approved": True, "overridden": False},
+    ]
+
+    stats = metrics.reviewer_stats(runs, reviews)
+
+    assert (stats["errors"], stats["unreviewed"], stats["designs"]) == (3, 1, 4)
+    assert stats["unreviewed_fraction"] == 0.25
+
+
+def test_reviewer_stats_with_only_unreviewed_designs():
+    stats = metrics.reviewer_stats([{"id": "a", "reviewer_errors": 3, "reviewer_unreviewed": 1}], [])
+
+    assert stats["n_reviews"] == 0
+    assert (stats["errors"], stats["unreviewed"], stats["designs"], stats["unreviewed_fraction"]) == (3, 1, 1, 1.0)
+
+
+def test_reviewer_stats_without_a_reviewer_have_no_fraction():
+    stats = metrics.reviewer_stats([{"id": "a"}], [])
+
+    assert (stats["errors"], stats["unreviewed"], stats["designs"]) == (0, 0, 0)
+    assert stats["unreviewed_fraction"] is None
+
+
+def test_curator_errors_count_failed_decisions_and_failed_candidate_reviews():
+    runs = [{"id": "a", "curator_errors": 2}, {"id": "b", "curator_errors": None}, {"id": "c"}]
+    decisions = [
+        {"run_id": "a", "reason": "curator error: boom"},
+        {"run_id": "a", "reason": "fine"},
+        {"run_id": "b", "reason": "curator error: again"},
+    ]
+
+    assert metrics.curator_errors(runs, decisions) == {"n": 4, "decisions": 2, "candidates": 2}
+    assert metrics.curator_errors([], []) == {"n": 0, "decisions": 0, "candidates": 0}

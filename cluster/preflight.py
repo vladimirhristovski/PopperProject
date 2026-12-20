@@ -6,10 +6,11 @@ import time
 import urllib.request
 from pathlib import Path
 
-from cluster import fetch, resources
+from cluster import fetch, phase0, resources
 from cluster.common import LOCAL_HOST, load_baseline
 from cluster.fetch import hf_home
 from cluster.resources import DEFAULT_WORKERS
+from popper_upgrade.answers.items import load_items
 from popper_upgrade.models import ServingError, check_environment, serving_for
 from popper_upgrade.serving import logs
 from popper_upgrade.serving.gpu import GpuBusy, gpu_processes, query_gpu_memory, wait_for_gpu
@@ -159,20 +160,48 @@ def _existing_parent(path):
     return path
 
 
-def check_disk(job):
+def _generation_gb(job, workdir):
+    rows = phase0.answering_rows(read_snapshot(job)["models"])
+    if not rows:
+        return 0
+    if workdir is not None:
+        config, _ = load_baseline()
+        try:
+            items = load_items(Path(config.DATA_DIR) / "items")
+            if phase0.data_ready(items, phase0.generated_dir(workdir), rows):
+                return 0
+        except (OSError, ValueError, KeyError):
+            pass
+    return max(row.get("min_disk_gb") or 0 for row in rows)
+
+
+def check_disk(job, workdir=None):
     model = model_row(job)
     required = model.get("min_disk_gb")
     target = hf_home()
     free = shutil.disk_usage(_existing_parent(target)).free / GB
-    if model["backend"] == "vllm" and fetch.weights_cached(model["served_model_id"], model.get("revision")):
-        detail = f"{free:.0f} GB free in {target}; the weights of {model['served_model_id']} are already there"
-        return _result("disk", True, detail)
-    if required is None:
+    generation = _generation_gb(job, workdir)
+    cached = model["backend"] == "vllm" and fetch.weights_cached(model["served_model_id"], model.get("revision"))
+    if cached:
+        required = 0
+    if required is None and not generation:
         return _result("disk", True, f"{free:.0f} GB free in {target}; no minimum is set for this model")
-    if free < required:
-        detail = f"the model weights need {required} GB free in {target} but only {free:.0f} GB is free"
+    total = (required or 0) + generation
+    held = f"; the weights of {model['served_model_id']} are already there" if cached else ""
+    if free < total:
+        detail = f"the model weights need {total} GB free in {target} but only {free:.0f} GB is free"
+        if generation:
+            detail += (
+                f" ({required or 0} GB for {model['served_model_id']} plus {generation} GB for the largest "
+                "answering model)"
+            )
         return _result("disk", False, detail)
-    return _result("disk", True, f"{free:.0f} GB free in {target}, {required} GB needed")
+    if cached and not generation:
+        return _result("disk", True, f"{free:.0f} GB free in {target}{held}")
+    detail = f"{free:.0f} GB free in {target}{held}, {total} GB needed"
+    if generation:
+        detail += f" ({generation} GB for the largest answering model)"
+    return _result("disk", True, detail)
 
 
 def prefetch_model(job, say=print):
@@ -182,7 +211,7 @@ def prefetch_model(job, say=print):
     try:
         fetch.download_model(model["served_model_id"], model.get("revision"), say=say)
     except fetch.DownloadError as e:
-        return str(e)
+        return e
     return None
 
 
@@ -192,7 +221,10 @@ def check_download(job):
         return _result("download", True, "no model download is needed for this job")
     problem = prefetch_model(job)
     if problem is not None:
-        return _result("download", False, problem)
+        result = _result("download", False, str(problem))
+        if getattr(problem, "retryable", False):
+            result["retryable"] = True
+        return result
     return _result("download", True, f"{model['served_model_id']} is in {hf_home()}")
 
 
@@ -299,7 +331,7 @@ def run_preflight(job, workdir, workers=DEFAULT_WORKERS):
         if name == MODEL_CHECK and not all(check["ok"] for check in checks):
             checks.append(_result(name, False, "not tried because an earlier check failed"))
             continue
-        arguments = {MODEL_CHECK: (job, workdir), "resources": (job, workers)}.get(name, (job,))
+        arguments = {MODEL_CHECK: (job, workdir), "disk": (job, workdir), "resources": (job, workers)}.get(name, (job,))
         checks.append(_run_check(name, globals()[function_name], *arguments))
     result = {"ok": all(check["ok"] for check in checks), "checks": checks}
     (workdir / "preflight.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

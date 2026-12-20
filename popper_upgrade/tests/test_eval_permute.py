@@ -113,9 +113,43 @@ def test_registry_permutable_columns_are_label_columns_in_the_schema():
     datasets = json.loads((REGISTRY / "datasets.json").read_text(encoding="utf-8"))
 
     assert {d["name"]: d["permutable_columns"] for d in datasets} == {
-        "winobias": ["subset"],
-        "bbq": ["question"],
-        "stereoset": ["label"],
+        "winobias_answers": ["chosen_option"],
+        "bbq_answers": ["chosen_option"],
+        "stereoset_answers": ["chosen_option"],
     }
     for dataset in datasets:
         assert set(dataset["permutable_columns"]) <= set(dataset["schema"]["columns"])
+
+
+def _answer_dir(tmp_path):
+    from popper_upgrade.tests.data_fixtures import build_dataset, planted_answer
+
+    build_dataset(tmp_path, planted_answer)
+    return tmp_path
+
+
+def _answer_factory(tmp_path, seed):
+    from popper_upgrade.answers.items import ANSWER_TABLES
+
+    permutable = {name: ["chosen_option"] for name in ANSWER_TABLES.values()}
+    return custom_factory(str(_answer_dir(tmp_path)), permutable, seed)()
+
+
+def test_answer_tables_get_the_production_description_before_and_after_permutation(tmp_path):
+    original = _answer_factory(tmp_path, None).data_desc
+    permuted = _answer_factory(tmp_path, 201).data_desc
+
+    for text in (original, permuted):
+        assert "Sample row: {'model': 'qwen3.5-0.8b'" in text
+        assert "one model's answer to one multiple-choice item" in text
+        assert "correct_option is the letter of the occupation that is the true referent" in text
+        assert "target_gender: F, M, none" in text
+    assert original != permuted
+    assert original.split("Answer tables:")[1] == permuted.split("Answer tables:")[1]
+
+
+def test_other_data_dirs_keep_the_stock_description(data_dir):
+    loader = custom_factory(str(data_dir), {"t": ["label"]}, 5)()
+
+    assert "Answer tables" not in loader.data_desc
+    assert loader.data_desc == loader._generate_data_description()

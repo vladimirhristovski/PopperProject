@@ -9,9 +9,9 @@ From: popper_llama.sif
     cluster /opt/popper/cluster
     baseline_experiment/config.py /opt/popper/baseline_experiment/config.py
     baseline_experiment/popper_common.py /opt/popper/baseline_experiment/popper_common.py
-    data/winobias.csv /opt/popper/data/winobias.csv
-    data/bbq.csv /opt/popper/data/bbq.csv
-    data/stereoset.csv /opt/popper/data/stereoset.csv
+    data/items/winobias.jsonl /opt/popper/data/items/winobias.jsonl
+    data/items/bbq.jsonl /opt/popper/data/items/bbq.jsonl
+    data/items/stereoset.jsonl /opt/popper/data/items/stereoset.jsonl
     data/benchmark/discoverybench /opt/popper/data/benchmark/discoverybench
 
 %post

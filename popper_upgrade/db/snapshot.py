@@ -9,9 +9,10 @@ from pathlib import Path
 
 import numpy as np
 
-from popper_upgrade.db.registry_repo import MODEL_COLUMNS
+from popper_upgrade.db.registry_repo import MODEL_COLUMNS, RegistryRepository
 from popper_upgrade.db.skills_repo import SKILL_COLUMNS, row_to_skill
 from popper_upgrade.skills.embedding import DEFAULT_EMBEDDING_MODEL
+from popper_upgrade.skills.prompts import PROMPTS
 from popper_upgrade.skills.schema import DecisionExample, Skill
 
 
@@ -36,6 +37,9 @@ def export_snapshot(conn, path, include_rejected=True):
         "from skills.skill_decisions where skill_id::text = any(%s::text[]) order by skill_id, created_at desc, id",
         (skill_ids,),
     ).fetchall()
+    registry = RegistryRepository(conn)
+    for role, text in PROMPTS.items():
+        registry.prompt_version(role, text)
     prompt_versions = conn.execute(
         "select id::text as id, role, text, hash from registry.prompt_versions order by hash"
     ).fetchall()

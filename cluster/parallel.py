@@ -284,6 +284,7 @@ def build_parallel(
     per_task=None,
     tasks=None,
     dispatcher_options=None,
+    data_dir=None,
 ):
     bundle = Path(bundle)
     root = bundle / PARTS_DIR
@@ -317,6 +318,8 @@ def build_parallel(
                 command += [flag, str(value)]
         if tasks:
             command += ["--tasks", ",".join(tasks)]
+        if data_dir is not None:
+            command += ["--data-dir", str(Path(data_dir).resolve())]
         return command
 
     def on_finished(finished):

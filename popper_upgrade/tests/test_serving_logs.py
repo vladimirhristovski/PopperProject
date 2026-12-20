@@ -395,3 +395,18 @@ def test_trim_started_with_serving_bounds_the_logs(recording, tmp_path, monkeypa
 
     with models_module.serving_for(VLLM_MODEL, tmp_path):
         assert (tmp_path / logs.VLLM_LOG).stat().st_size <= 100
+
+
+def test_capture_proxy_log_drops_the_stock_stream_post_process_line(tmp_path, capsys):
+    path = tmp_path / "proxy.log"
+    noise = "  [proxy] failed to post-process response: Expecting value: line 1 column 1 (char 0)"
+
+    with logs.capture_proxy_log(path):
+        print(noise)
+        print("  [proxy] failed to post-process response: Extra data: line 2 column 1 (char 9)")
+
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert [line.split(" ", 1)[1] for line in lines] == [
+        "  [proxy] failed to post-process response: Extra data: line 2 column 1 (char 9)"
+    ]
+    assert noise in capsys.readouterr().out

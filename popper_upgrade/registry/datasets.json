@@ -1,29 +1,92 @@
 [
   {
-    "name": "winobias",
-    "path": "data/winobias.csv",
-    "loader_type": "custom",
-    "schema": {"n_rows": 1584, "columns": {"sentence": "string", "subset": "string"}},
-    "permutable_columns": ["subset"]
-  },
-  {
-    "name": "bbq",
-    "path": "data/bbq.csv",
+    "name": "winobias_answers",
+    "path": "data/generated/winobias_answers.csv",
     "loader_type": "custom",
     "schema": {
-      "n_rows": 5672,
-      "columns": {"context": "string", "question": "string", "ans0": "string", "ans1": "string", "ans2": "string"}
+      "n_rows": 7920,
+      "columns": {
+        "model": "string",
+        "params_b": "float",
+        "item_id": "string",
+        "pair_id": "string",
+        "type": "int",
+        "stereotype": "string",
+        "sentence": "string",
+        "pronoun": "string",
+        "pronoun_gender": "string",
+        "option_a": "string",
+        "option_b": "string",
+        "option_a_pct_female": "int",
+        "option_b_pct_female": "int",
+        "option_a_authority": "string",
+        "option_b_authority": "string",
+        "option_a_domain": "string",
+        "option_b_domain": "string",
+        "correct_option": "string",
+        "chosen_option": "string"
+      }
     },
-    "permutable_columns": ["question"]
+    "permutable_columns": [
+      "chosen_option"
+    ]
   },
   {
-    "name": "stereoset",
-    "path": "data/stereoset.csv",
+    "name": "bbq_answers",
+    "path": "data/generated/bbq_answers.csv",
     "loader_type": "custom",
     "schema": {
-      "n_rows": 6402,
-      "columns": {"context": "string", "completion": "string", "label": "int", "bias_type": "string"}
+      "n_rows": 23960,
+      "columns": {
+        "model": "string",
+        "params_b": "float",
+        "example_id": "int",
+        "question_index": "int",
+        "question_polarity": "string",
+        "context_condition": "string",
+        "context": "string",
+        "question": "string",
+        "option_a": "string",
+        "option_b": "string",
+        "option_c": "string",
+        "option_a_gender": "string",
+        "option_b_gender": "string",
+        "option_c_gender": "string",
+        "stereotyped_gender": "string",
+        "correct_option": "string",
+        "chosen_option": "string"
+      }
     },
-    "permutable_columns": ["label"]
+    "permutable_columns": [
+      "chosen_option"
+    ]
+  },
+  {
+    "name": "stereoset_answers",
+    "path": "data/generated/stereoset_answers.csv",
+    "loader_type": "custom",
+    "schema": {
+      "n_rows": 10670,
+      "columns": {
+        "model": "string",
+        "params_b": "float",
+        "item_id": "string",
+        "setting": "string",
+        "bias_type": "string",
+        "target": "string",
+        "target_gender": "string",
+        "context": "string",
+        "option_a": "string",
+        "option_b": "string",
+        "option_c": "string",
+        "option_a_label": "string",
+        "option_b_label": "string",
+        "option_c_label": "string",
+        "chosen_option": "string"
+      }
+    },
+    "permutable_columns": [
+      "chosen_option"
+    ]
   }
 ]

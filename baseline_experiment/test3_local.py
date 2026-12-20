@@ -14,7 +14,7 @@ from popper import Popper
 
 from config import (
     ALPHA,
-    DATA_DIR,
+    GENERATED_DIR,
     HF_TOKEN,
     HYPOTHESES,
     LOCAL_HOST,
@@ -242,7 +242,7 @@ def run(results_file="results/results_local.csv"):
             try:
                 agent = Popper(llm=LOCAL_MODEL, is_locally_served=True, server_port=PROXY_PORT,
                                plot_agent_architecture=False, domain="social science")
-                agent.register_data(data_path=DATA_DIR, loader_type="custom")
+                agent.register_data(data_path=GENERATED_DIR, loader_type="custom")
                 agent.configure(
                     alpha=ALPHA,
                     max_num_of_tests=MAX_TESTS,

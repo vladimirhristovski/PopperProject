@@ -1,6 +1,7 @@
 import json
 import statistics
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,6 +13,7 @@ PLAN = "plan.json"
 LEARN = "learn"
 EVALUATE = "evaluate"
 STALE_MESSAGE = "the job stopped before this run finished"
+MAX_ATTEMPTS = 3
 
 
 def now():
@@ -85,6 +87,31 @@ def final_runs(bundle):
     return list(best.values())
 
 
+def exhausted_keys(bundle, limit=MAX_ATTEMPTS):
+    attempts = Counter()
+    completed = set()
+    phases = experiment_phases(bundle)
+    for row in merged_runs(bundle).values():
+        if run_phase(row, phases) != EVALUATE:
+            continue
+        key = run_key(row)
+        if row.get("status") == "completed":
+            completed.add(key)
+        elif row.get("status") == "error" and row.get("error") != STALE_MESSAGE:
+            attempts[key] += 1
+    return {key for key, count in attempts.items() if count >= limit and key not in completed}
+
+
+def abandoned_runs(bundle, limit=MAX_ATTEMPTS):
+    exhausted = exhausted_keys(bundle, limit)
+    return [row for row in final_runs(bundle) if row.get("status") != "completed" and run_key(row) in exhausted]
+
+
+def settled_runs(bundle, limit=MAX_ATTEMPTS):
+    exhausted = exhausted_keys(bundle, limit)
+    return [row for row in final_runs(bundle) if row.get("status") == "completed" or run_key(row) in exhausted]
+
+
 def experiment_phases(bundle):
     return {
         row["id"]: (row.get("spec") or {}).get("phase") or EVALUATE for row in read_lines(Path(bundle) / EXPERIMENTS)
@@ -112,12 +139,14 @@ def run_seconds(row):
     return max(0.0, (finished - started).total_seconds())
 
 
-def phase_median_seconds(bundle, phase):
+def phase_median_seconds(bundle, phase, arm=None):
     phases = experiment_phases(bundle)
     values = [
         run_seconds(row)
         for row in merged_runs(bundle).values()
-        if row.get("status") == "completed" and run_phase(row, phases) == phase
+        if row.get("status") == "completed"
+        and run_phase(row, phases) == phase
+        and (arm is None or row.get("arm") == arm)
     ]
     values = [value for value in values if value is not None]
     return statistics.median(values) if values else None

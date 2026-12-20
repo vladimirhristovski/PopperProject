@@ -3,6 +3,8 @@ import math
 import statistics
 from collections import defaultdict
 
+from popper_upgrade.skills.schema import ERROR_REASON_PREFIX
+
 
 def wilson(k, n, z=1.96):
     if n == 0:
@@ -37,7 +39,7 @@ def power(runs):
 
 
 def _labelled(runs):
-    return [run for run in completed(runs) if run.get("answer") is not None]
+    return [run for run in completed(runs) if isinstance(run.get("answer"), bool)]
 
 
 def accuracy(runs):
@@ -45,9 +47,73 @@ def accuracy(runs):
     return _rate(sum(1 for run in labelled if bool(run.get("res")) == run["answer"]), len(labelled))
 
 
+def _is_zero_test(run):
+    return run.get("status") == "completed" and run.get("n_tests") == 0
+
+
+def zero_tests(runs):
+    kept = [run for run in runs if not _is_zero_test(run)]
+    return {
+        "n": len(runs) - len(kept),
+        "type1": type1(kept),
+        "power": power(kept),
+        "accuracy": accuracy(kept),
+    }
+
+
 def error_rate(runs):
     n_errors = len(errored(runs))
     return _rate(n_errors, n_errors + len(completed(runs)))
+
+
+def _key(run):
+    if "hypothesis" not in run or "arm" not in run:
+        return ("id", run.get("id"))
+    return (
+        run.get("model_name"),
+        run["arm"],
+        run.get("task"),
+        run["hypothesis"],
+        run.get("replicate"),
+        bool(run.get("permuted")),
+    )
+
+
+def final_runs(runs):
+    best = {}
+    for run in runs:
+        key = _key(run)
+        held = best.get(key)
+        if held is None or run.get("status") == "completed" or held.get("status") != "completed":
+            best[key] = run
+    return list(best.values())
+
+
+def total(values):
+    values = [value for value in values if value is not None]
+    return sum(values) if values else None
+
+
+def attempts(runs):
+    return {
+        "n_attempts": len(runs),
+        "errored_attempts": len(errored(runs)),
+        "tokens_in": total(run.get("tokens_in") for run in runs),
+        "tokens_out": total(run.get("tokens_out") for run in runs),
+        "cost_usd": total(run.get("cost_usd") for run in runs),
+    }
+
+
+def truncation(runs):
+    counts = [_length_count(run) for run in completed(runs)]
+    return {"runs_truncated": sum(1 for count in counts if count), "length_finishes": sum(counts)}
+
+
+def _length_count(run):
+    reasons = run.get("finish_reasons")
+    if isinstance(reasons, dict):
+        return int(reasons.get("length") or 0)
+    return int(run.get("n_length") or 0)
 
 
 def _summary(values):
@@ -59,20 +125,31 @@ def _summary(values):
 
 def cost(runs):
     done = completed(runs)
-    keys = ("tokens_in", "tokens_out", "n_tests", "wall_time_s")
+    keys = ("tokens_in", "tokens_out", "n_tests", "wall_time_s", "cost_usd")
     result = {key: _summary(run.get(key) for run in done) for key in keys}
-    labelled = _labelled(done)
-    correct = sum(1 for run in labelled if bool(run.get("res")) == run["answer"])
-    tokens = [(run.get("tokens_in"), run.get("tokens_out")) for run in labelled]
-    spent = sum((tin or 0) + (tout or 0) for tin, tout in tokens)
-    has_tokens = any(tin is not None or tout is not None for tin, tout in tokens)
-    result["cost_per_correct"] = spent / correct if correct and has_tokens else None
+    tests = defaultdict(int)
+    for run in done:
+        if run.get("n_tests") is not None:
+            tests[str(run["n_tests"])] += 1
+    result["n_tests_dist"] = dict(sorted(tests.items(), key=lambda item: float(item[0])))
     return result
+
+
+def _sum_counts(runs, key):
+    return sum(run.get(key) or 0 for run in runs)
 
 
 def reviewer_stats(runs, reviews):
     run_ids = {run["id"] for run in runs if "id" in run}
     own = [review for review in reviews if review["run_id"] in run_ids]
+    unreviewed = _sum_counts(runs, "reviewer_unreviewed")
+    designs = len(own) + unreviewed
+    outage = {
+        "errors": _sum_counts(runs, "reviewer_errors"),
+        "unreviewed": unreviewed,
+        "designs": designs,
+        "unreviewed_fraction": unreviewed / designs if designs else None,
+    }
     attempts = defaultdict(int)
     overridden = set()
     for review in own:
@@ -81,13 +158,25 @@ def reviewer_stats(runs, reviews):
         if review.get("overridden"):
             overridden.add(key)
     if not own:
-        return {"n_reviews": 0, "rejection_rate": None, "override_rate": None, "mean_attempts": None}
+        return {"n_reviews": 0, "rejection_rate": None, "override_rate": None, "mean_attempts": None, **outage}
     return {
         "n_reviews": len(own),
         "rejection_rate": sum(1 for review in own if not review["approved"]) / len(own),
         "override_rate": len(overridden) / len(attempts),
         "mean_attempts": statistics.fmean(attempts.values()),
+        **outage,
     }
+
+
+def curator_errors(runs, decisions):
+    run_ids = {run["id"] for run in runs if "id" in run}
+    failed = sum(
+        1
+        for row in decisions
+        if row.get("run_id") in run_ids and str(row.get("reason") or "").startswith(ERROR_REASON_PREFIX)
+    )
+    candidates = _sum_counts(runs, "curator_errors")
+    return {"n": failed + candidates, "decisions": failed, "candidates": candidates}
 
 
 def context_hash(text):

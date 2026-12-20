@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from cluster import common
+from popper_upgrade.answers.items import default_generated_dir
 from popper_upgrade.db.bundle import BundleSink
 from popper_upgrade.db.snapshot import SnapshotSkillSource
 from popper_upgrade.eval.run_experiment import EXIT_SERVER_EXITED, _model_entry, run_single, server_responding
@@ -44,6 +45,7 @@ def parse_args(argv):
     parser.add_argument("--replicates", type=int)
     parser.add_argument("--examples-per-task", type=int)
     parser.add_argument("--tasks")
+    parser.add_argument("--data-dir")
     parser.add_argument("--log", required=True)
     return parser.parse_args(argv)
 
@@ -66,11 +68,11 @@ def _execute(args):
     if code is not None:
         return code
     try:
-        config = common._load_config()
+        common._load_config()
         source = SnapshotSkillSource(args.library, Embedder())
         model_row = _model_entry(source, args.model)
         part_dir = Path(args.part_dir)
-        sink = BundleSink(part_dir, source)
+        sink = BundleSink(part_dir, source, peers=[part_dir.parent.parent])
         trajectories = part_dir / "trajectories"
         trajectories.mkdir(parents=True, exist_ok=True)
         if not server_responding(args.upstream_port):
@@ -89,7 +91,7 @@ def _execute(args):
                 counter.port,
                 replicates=args.replicates,
                 per_task=args.examples_per_task,
-                data_dir=config.DATA_DIR,
+                data_dir=args.data_dir or str(default_generated_dir()),
                 trajectory_dir=trajectories,
                 tasks=args.tasks.split(",") if args.tasks else None,
             )

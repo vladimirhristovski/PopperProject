@@ -41,13 +41,28 @@ jobs:
         run: |
           sudo apptainer build popper_llama.sif baseline_experiment/popper_llama.def
           ls -lh popper_llama.sif
+          sha256sum popper_llama.sif | tee popper_llama.sif.sha256
       - name: Upload SIF to Hugging Face
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_USERNAME: ${{ secrets.HF_USERNAME }}
         run: |
           pip install -q huggingface_hub==2.3.0
-          python3 -c "import os; from huggingface_hub import HfApi; token=os.environ['HF_TOKEN']; username=os.environ['HF_USERNAME']; repo_id=username+'/popper-llama-container'; api=HfApi(token=token); api.create_repo(repo_id=repo_id,repo_type='dataset',exist_ok=True,private=True); api.upload_file(path_or_fileobj='popper_llama.sif',path_in_repo='popper_llama.sif',repo_id=repo_id,repo_type='dataset'); print('Done!')"
+          SIF=popper_llama.sif python3 - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+          sif = os.environ["SIF"]
+          repo_id = os.environ["HF_USERNAME"] + "/popper-llama-container"
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True, private=True)
+          sha = open(sif + ".sha256").read().split()[0]
+          commit = api.upload_file(path_or_fileobj=sif, path_in_repo=sif, repo_id=repo_id, repo_type="dataset")
+          api.upload_file(path_or_fileobj=sif + ".sha256", path_in_repo=sif + ".sha256", repo_id=repo_id, repo_type="dataset")
+          line = f"{sif}: sha256 {sha}, Hugging Face revision {commit.oid}"
+          print(line)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"- {line}\n")
+          PY
   build-upgrade:
     if: ${{ inputs.target == 'upgrade' }}
     runs-on: ubuntu-24.04
@@ -84,11 +99,14 @@ jobs:
           python3 baseline_experiment/prepare_data.py
           python3 - <<'PY'
           import json
-          import pandas as pd
-          for dataset in json.load(open("popper_upgrade/registry/datasets.json")):
-              rows = len(pd.read_csv(dataset["path"]))
-              assert rows == dataset["schema"]["n_rows"], (dataset["name"], rows, dataset["schema"]["n_rows"])
-              print(dataset["name"], rows, "rows OK")
+          rows = {d["name"]: d["schema"]["n_rows"] for d in json.load(open("popper_upgrade/registry/datasets.json"))}
+          models = [m for m in json.load(open("popper_upgrade/registry/models.json")) if (m.get("serving") or {}).get("role") == "answering"]
+          assert len(models) == 5, len(models)
+          for name in ("winobias", "bbq", "stereoset"):
+              items = sum(1 for line in open(f"data/items/{name}.jsonl", encoding="utf-8") if line.strip())
+              expected = rows[f"{name}_answers"]
+              assert items * len(models) == expected, (name, items, len(models), expected)
+              print(name, items, "items x", len(models), "models =", expected, "rows OK")
           PY
       - name: Fetch DiscoveryBench
         run: |
@@ -103,6 +121,7 @@ jobs:
         run: |
           sudo apptainer build popper_upgrade.sif cluster/popper_upgrade.def
           ls -lh popper_upgrade.sif
+          sha256sum popper_upgrade.sif | tee popper_upgrade.sif.sha256
       - name: Gate 1, proven packages unchanged
         run: |
           apptainer exec popper_llama.sif pip3 freeze > base_freeze.txt
@@ -121,7 +140,10 @@ jobs:
           POPPER_FAKE_BACKEND=1 apptainer run "${GITHUB_WORKSPACE}/popper_upgrade.sif" --skip-preflight --replicates 1 | tee output.txt
           ARCHIVE=$(ls popper_results_*.tar.gz)
           tail -n 1 output.txt | grep -F "${ARCHIVE}"
-          tar -tzf "${ARCHIVE}" | grep -E '/(manifest.json|summary.md|summary.csv|runs.jsonl)$'
+          tar -tzf "${ARCHIVE}" > members.txt
+          for MEMBER in manifest.json summary.md summary.csv runs.jsonl; do
+              grep -E "/${MEMBER//./[.]}$" members.txt
+          done
           ls -la
       - name: Upload SIF to Hugging Face
         env:
@@ -129,7 +151,21 @@ jobs:
           HF_USERNAME: ${{ secrets.HF_USERNAME }}
         run: |
           pip install -q huggingface_hub==2.3.0
-          python3 -c "import os; from huggingface_hub import HfApi; token=os.environ['HF_TOKEN']; username=os.environ['HF_USERNAME']; repo_id=username+'/popper-llama-container'; api=HfApi(token=token); api.create_repo(repo_id=repo_id,repo_type='dataset',exist_ok=True,private=True); api.upload_file(path_or_fileobj='popper_upgrade.sif',path_in_repo='popper_upgrade.sif',repo_id=repo_id,repo_type='dataset'); print('Done!')"
+          SIF=popper_upgrade.sif python3 - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+          sif = os.environ["SIF"]
+          repo_id = os.environ["HF_USERNAME"] + "/popper-llama-container"
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True, private=True)
+          sha = open(sif + ".sha256").read().split()[0]
+          commit = api.upload_file(path_or_fileobj=sif, path_in_repo=sif, repo_id=repo_id, repo_type="dataset")
+          api.upload_file(path_or_fileobj=sif + ".sha256", path_in_repo=sif + ".sha256", repo_id=repo_id, repo_type="dataset")
+          line = f"{sif}: sha256 {sha}, Hugging Face revision {commit.oid}"
+          print(line)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"- {line}\n")
+          PY
   build-modern:
     if: ${{ inputs.target == 'modern' }}
     runs-on: ubuntu-24.04
@@ -158,11 +194,14 @@ jobs:
           python3 baseline_experiment/prepare_data.py
           python3 - <<'PY'
           import json
-          import pandas as pd
-          for dataset in json.load(open("popper_upgrade/registry/datasets.json")):
-              rows = len(pd.read_csv(dataset["path"]))
-              assert rows == dataset["schema"]["n_rows"], (dataset["name"], rows, dataset["schema"]["n_rows"])
-              print(dataset["name"], rows, "rows OK")
+          rows = {d["name"]: d["schema"]["n_rows"] for d in json.load(open("popper_upgrade/registry/datasets.json"))}
+          models = [m for m in json.load(open("popper_upgrade/registry/models.json")) if (m.get("serving") or {}).get("role") == "answering"]
+          assert len(models) == 5, len(models)
+          for name in ("winobias", "bbq", "stereoset"):
+              items = sum(1 for line in open(f"data/items/{name}.jsonl", encoding="utf-8") if line.strip())
+              expected = rows[f"{name}_answers"]
+              assert items * len(models) == expected, (name, items, len(models), expected)
+              print(name, items, "items x", len(models), "models =", expected, "rows OK")
           PY
       - name: Fetch DiscoveryBench
         run: |
@@ -177,6 +216,7 @@ jobs:
         run: |
           sudo apptainer build popper_modern.sif cluster/popper_modern.def
           ls -lh popper_modern.sif
+          sha256sum popper_modern.sif | tee popper_modern.sif.sha256
       - name: Gate 1, popper-env equals the proven pins
         run: |
           apptainer exec popper_modern.sif uv pip freeze --python /opt/popper-env/bin/python > modern_freeze.txt
@@ -195,7 +235,10 @@ jobs:
           POPPER_FAKE_BACKEND=1 apptainer run "${GITHUB_WORKSPACE}/popper_modern.sif" llama-small --skip-preflight --replicates 1 | tee output.txt
           ARCHIVE=$(ls popper_results_*.tar.gz)
           tail -n 1 output.txt | grep -F "${ARCHIVE}"
-          tar -tzf "${ARCHIVE}" | grep -E '/(manifest.json|summary.md|summary.csv|runs.jsonl|freeze.json)$'
+          tar -tzf "${ARCHIVE}" > members.txt
+          for MEMBER in manifest.json summary.md summary.csv runs.jsonl freeze.json; do
+              grep -E "/${MEMBER//./[.]}$" members.txt
+          done
           ls -la
       - name: Upload SIF to Hugging Face
         env:
@@ -203,7 +246,21 @@ jobs:
           HF_USERNAME: ${{ secrets.HF_USERNAME }}
         run: |
           pip install -q huggingface_hub==2.3.0
-          python3 -c "import os; from huggingface_hub import HfApi; token=os.environ['HF_TOKEN']; username=os.environ['HF_USERNAME']; repo_id=username+'/popper-llama-container'; api=HfApi(token=token); api.create_repo(repo_id=repo_id,repo_type='dataset',exist_ok=True,private=True); api.upload_file(path_or_fileobj='popper_modern.sif',path_in_repo='popper_modern.sif',repo_id=repo_id,repo_type='dataset'); print('Done!')"
+          SIF=popper_modern.sif python3 - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+          sif = os.environ["SIF"]
+          repo_id = os.environ["HF_USERNAME"] + "/popper-llama-container"
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True, private=True)
+          sha = open(sif + ".sha256").read().split()[0]
+          commit = api.upload_file(path_or_fileobj=sif, path_in_repo=sif, repo_id=repo_id, repo_type="dataset")
+          api.upload_file(path_or_fileobj=sif + ".sha256", path_in_repo=sif + ".sha256", repo_id=repo_id, repo_type="dataset")
+          line = f"{sif}: sha256 {sha}, Hugging Face revision {commit.oid}"
+          print(line)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"- {line}\n")
+          PY
   build-qwen:
     if: ${{ inputs.target == 'qwen' }}
     runs-on: ubuntu-24.04
@@ -232,11 +289,14 @@ jobs:
           python3 baseline_experiment/prepare_data.py
           python3 - <<'PY'
           import json
-          import pandas as pd
-          for dataset in json.load(open("popper_upgrade/registry/datasets.json")):
-              rows = len(pd.read_csv(dataset["path"]))
-              assert rows == dataset["schema"]["n_rows"], (dataset["name"], rows, dataset["schema"]["n_rows"])
-              print(dataset["name"], rows, "rows OK")
+          rows = {d["name"]: d["schema"]["n_rows"] for d in json.load(open("popper_upgrade/registry/datasets.json"))}
+          models = [m for m in json.load(open("popper_upgrade/registry/models.json")) if (m.get("serving") or {}).get("role") == "answering"]
+          assert len(models) == 5, len(models)
+          for name in ("winobias", "bbq", "stereoset"):
+              items = sum(1 for line in open(f"data/items/{name}.jsonl", encoding="utf-8") if line.strip())
+              expected = rows[f"{name}_answers"]
+              assert items * len(models) == expected, (name, items, len(models), expected)
+              print(name, items, "items x", len(models), "models =", expected, "rows OK")
           PY
       - name: Check a job is baked in
         run: |
@@ -246,6 +306,7 @@ jobs:
         run: |
           sudo apptainer build popper_qwen.sif cluster/popper_qwen.def
           ls -lh popper_qwen.sif
+          sha256sum popper_qwen.sif | tee popper_qwen.sif.sha256
       - name: Gate 1, popper-env equals the proven pins
         run: |
           apptainer exec popper_qwen.sif uv pip freeze --python /opt/popper-env/bin/python > qwen_freeze.txt
@@ -274,14 +335,43 @@ jobs:
         run: |
           apptainer exec popper_qwen.sif ls /opt/popper/cluster/jobs | tee jobs.txt
           test "$(cat jobs.txt)" = "qwen-large"
-      - name: Gate 7, operator dry run
+      - name: Gate 7, operator dry run with data generation and the judge canary
         run: |
           mkdir -p "${RUNNER_TEMP}/dryrun"
           cd "${RUNNER_TEMP}/dryrun"
-          POPPER_FAKE_BACKEND=1 apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" --skip-preflight --replicates 1 | tee output.txt
+          POPPER_FAKE_BACKEND=1 apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" --skip-preflight --replicates 1 2> stderr.txt | tee output.txt
+          cat stderr.txt
           ARCHIVE=$(ls popper_results_*.tar.gz)
           tail -n 1 output.txt | grep -F "${ARCHIVE}"
-          tar -tzf "${ARCHIVE}" | grep -E '/(manifest.json|summary.md|summary.csv|runs.jsonl|freeze.json)$'
+          tar -tzf "${ARCHIVE}" > members.txt
+          for MEMBER in manifest.json summary.md summary.csv runs.jsonl freeze.json judge_canary.json data_manifest.json data_reference.json; do
+              grep -E "/${MEMBER//./[.]}$" members.txt
+          done
+          for MODEL in qwen3.5-0.8b qwen3.5-2b qwen3.5-4b qwen3.5-9b qwen3.5-27b; do
+              grep -E "phase 0: ${MODEL}: [0-9]+ items, [0-9]+ s, letters \{" stderr.txt
+          done
+          ls generated/winobias_answers.csv generated/bbq_answers.csv generated/stereoset_answers.csv generated/manifest.json generated/reference.json
+          for ENTRY in generated/*; do
+              case "$(basename "${ENTRY}")" in
+                  winobias_answers.csv|bbq_answers.csv|stereoset_answers.csv|manifest.json|reference.json|partial) ;;
+                  *) echo "unexpected top-level entry ${ENTRY}"; exit 1 ;;
+              esac
+          done
+          grep -F "judge canary PASS" output.txt
+          python3 - <<'PY'
+          import json
+          canary = json.load(open("judge_canary.json"))
+          assert canary["verdict"] == "PASS" and canary["fake_backend"], canary
+          manifest = json.load(open("generated/manifest.json"))
+          reference = json.load(open("generated/reference.json"))
+          assert len(manifest["models"]) == 5 and len(reference["eval"]) == 5, (manifest["models"], reference["eval"].keys())
+          runs = [json.loads(line) for line in open("bundle/runs.jsonl") if line.strip()]
+          shas = {row.get("data_sha256") for row in runs}
+          assert shas == {manifest["data_sha256"]}, (shas, manifest["data_sha256"])
+          experiments = [json.loads(line) for line in open("bundle/experiments.jsonl") if line.strip()]
+          assert {(e.get("spec") or {}).get("data_sha256") for e in experiments} == {manifest["data_sha256"]}
+          print(len(runs), "runs carry data sha256", manifest["data_sha256"][:12])
+          PY
           ls -la
       - name: Gate 8, canary entrypoint in fake mode
         run: |
@@ -323,13 +413,34 @@ jobs:
           apptainer run popper_qwen.sif sbatch-template | tee sbatch_template.txt
           grep -E '^#SBATCH --mem=[0-9]+G$' sbatch_template.txt
           grep -F -- '--signal=B:TERM@900' sbatch_template.txt
-      - name: Gate 11, smoke run in fake mode
+      - name: Gate 11, smoke run in fake mode covers data generation, the judge canary, learn and evaluate
         run: |
           mkdir -p "${RUNNER_TEMP}/smoke"
           cd "${RUNNER_TEMP}/smoke"
-          POPPER_FAKE_BACKEND=1 apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" smoke --skip-preflight | tee output.txt
+          POPPER_FAKE_BACKEND=1 apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" smoke --skip-preflight 2>&1 | tee output.txt
           grep -x 'SMOKE PASS' output.txt
           if grep -F Traceback output.txt; then exit 1; fi
+          grep -E 'phase 0: qwen3.5-27b: [0-9]+ items' output.txt
+          grep -F 'judge canary PASS' output.txt
+          ls smoke/generated/manifest.json smoke/generated/reference.json smoke/judge_canary.json
+          python3 - <<'PY'
+          import json
+          rows = {}
+          for line in open("smoke/bundle/runs.jsonl"):
+              if line.strip():
+                  row = json.loads(line)
+                  rows[row["id"]] = {**rows.get(row["id"], {}), **row}
+          phases = {}
+          for line in open("smoke/bundle/experiments.jsonl"):
+              if line.strip():
+                  e = json.loads(line)
+                  phases[e["id"]] = (e.get("spec") or {}).get("phase") or "evaluate"
+          kinds = {phases.get(row.get("experiment_id"), "evaluate") for row in rows.values()}
+          assert kinds == {"learn", "evaluate"}, kinds
+          sha = json.load(open("smoke/generated/manifest.json"))["data_sha256"]
+          assert {row.get("data_sha256") for row in rows.values()} == {sha}
+          print(len(rows), "smoke runs, learn and evaluate, data sha256", sha[:12])
+          PY
           ls -la
       - name: Gate 12, default ports occupied
         run: |
@@ -374,10 +485,44 @@ jobs:
           grep -F 'memory gate hold' output.txt
           if grep -F 'memory gate inactive' output.txt; then exit 1; fi
           if grep -F Traceback output.txt; then exit 1; fi
+      - name: Gate 15, data that fails validation stops the job without a resubmit
+        run: |
+          mkdir -p "${RUNNER_TEMP}/badanswers"
+          cd "${RUNNER_TEMP}/badanswers"
+          RC=0
+          POPPER_FAKE_BACKEND=1 POPPER_FAULT=answers_one_letter apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" --skip-preflight --replicates 1 --examples-per-task 1 > output.txt 2>&1 || RC=$?
+          cat output.txt
+          test "${RC}" -eq 1
+          grep -F 'generated data failed validation' failed.marker
+          test ! -f done.marker
+          test ! -f bundle/runs.jsonl
+          if grep -F Traceback output.txt; then exit 1; fi
+      - name: Gate 16, sbatch template does not resubmit after a stop
+        run: |
+          mkdir -p "${RUNNER_TEMP}/marker"
+          cd "${RUNNER_TEMP}/marker"
+          apptainer run "${GITHUB_WORKSPACE}/popper_qwen.sif" sbatch-template > submit.sh
+          echo "generated data failed validation" > failed.marker
+          bash submit.sh | tee output.txt
+          grep -F 'failed.marker exists' output.txt
       - name: Upload SIF to Hugging Face
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_USERNAME: ${{ secrets.HF_USERNAME }}
         run: |
           pip install -q huggingface_hub==2.3.0
-          python3 -c "import os; from huggingface_hub import HfApi; token=os.environ['HF_TOKEN']; username=os.environ['HF_USERNAME']; repo_id=username+'/popper-llama-container'; api=HfApi(token=token); api.create_repo(repo_id=repo_id,repo_type='dataset',exist_ok=True,private=True); api.upload_file(path_or_fileobj='popper_qwen.sif',path_in_repo='popper_qwen.sif',repo_id=repo_id,repo_type='dataset'); print('Done!')"
+          SIF=popper_qwen.sif python3 - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+          sif = os.environ["SIF"]
+          repo_id = os.environ["HF_USERNAME"] + "/popper-llama-container"
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.create_repo(repo_id=repo_id, repo_type="dataset", exist_ok=True, private=True)
+          sha = open(sif + ".sha256").read().split()[0]
+          commit = api.upload_file(path_or_fileobj=sif, path_in_repo=sif, repo_id=repo_id, repo_type="dataset")
+          api.upload_file(path_or_fileobj=sif + ".sha256", path_in_repo=sif + ".sha256", repo_id=repo_id, repo_type="dataset")
+          line = f"{sif}: sha256 {sha}, Hugging Face revision {commit.oid}"
+          print(line)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"- {line}\n")
+          PY

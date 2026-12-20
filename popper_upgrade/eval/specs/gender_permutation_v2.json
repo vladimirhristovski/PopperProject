@@ -78,8 +78,8 @@
     "time_limit": 60
   },
   "prompt_versions": {
-    "curator": "71f1da4229345c516c897216030065483a57d3b2ca7447e03cc8d9b41db389ff",
-    "reviewer": "becb1a88b418811c5b915a86aee9ba15213a8635021277c70190e6b0d4c9e0dd",
+    "curator": "bcf2f34607453af20480aedb00555c3b48bde1047fd899b08fc573e6eacbe446",
+    "reviewer": "6b84e6e0977a38220762bebc345a1a99254312e156579aa193425e4aa6c3d881",
     "extractor": "a5aec4d4cda3ecdd968cdef65a40fe0f8690a5af834ea7beeab21714ec66f3cf"
   }
 }

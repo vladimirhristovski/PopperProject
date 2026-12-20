@@ -385,8 +385,22 @@ def test_two_phase_job_learns_freezes_and_evaluates(job_env, monkeypatch):
     assert manifest["snapshot_id"] == freeze["base_snapshot_id"]
 
 
-def test_empty_learned_library_is_flagged_and_evaluation_still_runs(job_env, monkeypatch):
+def test_a_library_that_gained_no_skills_stops_the_job_before_evaluation(job_env, monkeypatch, capsys):
     job = _learning_job(job_env, monkeypatch, [])
+    monkeypatch.setattr(job_module, "_fake_backend", lambda: False)
+
+    code = job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True, workers=1)
+
+    assert code != 0
+    assert "the skill arms would equal the baseline" in capsys.readouterr().out
+    archive = _latest_archive(job_env.workdir)
+    phases = {row["spec"]["phase"] for row in _lines(archive, "experiments.jsonl")}
+    assert phases == {"learn"}
+
+
+def test_empty_learned_library_is_flagged_and_evaluation_still_runs_on_the_fake_backend(job_env, monkeypatch):
+    job = _learning_job(job_env, monkeypatch, [])
+    monkeypatch.setattr(job_module, "_fake_backend", lambda: True)
 
     assert job_module.run_job(job["dir"], job_env.workdir, skip_preflight=True, workers=1) == 0
 
@@ -562,6 +576,17 @@ def test_workers_one_is_the_unchanged_serial_path(job_env, monkeypatch):
     _run(job_env, workers=1)
 
     assert seen["parallel"] is None
+
+
+@pytest.mark.parametrize("fake", [True, False])
+def test_the_learning_stops_are_off_only_for_the_fake_backend(job_env, monkeypatch, fake):
+    seen = {}
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: seen.update(kwargs) or 1)
+    monkeypatch.setattr(job_module, "_fake_backend", lambda: fake)
+
+    _run(job_env, workers=1)
+
+    assert seen["learning_stops"] is (not fake)
 
 
 def test_more_workers_build_the_parallel_callable_from_the_plan(job_env, monkeypatch, capsys):
@@ -1055,7 +1080,9 @@ def test_final_pack_archive_error_without_a_new_completed_run_marks_failed_and_e
     _archive_line(capsys, job_env.workdir)
 
 
-def test_before_stop_archive_error_without_a_new_completed_run_marks_failed(job_env, monkeypatch, capsys):
+def test_before_stop_archive_error_on_a_signal_without_a_new_completed_run_writes_no_marker(
+    job_env, monkeypatch, capsys
+):
     calls = []
 
     def stop_after_errors(count):
@@ -1070,7 +1097,7 @@ def test_before_stop_archive_error_without_a_new_completed_run_marks_failed(job_
     code = _run(job_env)
 
     assert code == 128 + signal.SIGTERM
-    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
+    assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
     _archive_line(capsys, job_env.workdir)
 
 

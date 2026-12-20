@@ -20,6 +20,12 @@ REGISTRY_DIR = Path(popper_upgrade.__file__).parent / "registry"
 MODEL = "casperhansen/llama-3.3-70b-instruct-awq"
 
 
+def _answering_revisions():
+    from popper_upgrade.answers.items import answering_models
+
+    return {model["name"]: model["revision"] for model in answering_models(REGISTRY_DIR)}
+
+
 def _spec(tmp_path, models=(MODEL,)):
     spec = {
         "name": "built_v1",
@@ -75,7 +81,7 @@ def test_build_snapshot_carries_the_pinned_revision(db, registry, tmp_path):
 
     snapshot = json.loads((out / "snapshot.json").read_text(encoding="utf-8"))
     revisions = {m["name"]: m["revision"] for m in snapshot["models"] if m["revision"]}
-    assert revisions == {"qwen-large": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0"}
+    assert revisions == {"qwen-large": "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0", **_answering_revisions()}
 
 
 def test_build_refuses_a_snapshot_derived_from_test_hypotheses(db, registry, tmp_path):

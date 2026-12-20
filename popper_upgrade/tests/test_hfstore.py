@@ -260,6 +260,7 @@ def test_backlog_covers_parts_learn_and_result_archives(tmp_path):
     assert store.flush(timeout=5) is True
     assert sorted(api.uploaded) == [
         "snap/archives/popper_results_demo_part01_1.tar.gz",
+        "snap/diagnostics/popper_diagnostics_demo_1.tar.gz",
         "snap/learn.tar.gz",
         "snap/parts/p1.tar.gz",
     ]

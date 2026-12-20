@@ -23,7 +23,7 @@ def _experiment(repo):
     return experiment_id
 
 
-def _add(repo, experiment_id, model, arm, res, answer, permuted=False, status="completed", **result):
+def _add(repo, experiment_id, model, arm, res, answer, permuted=False, status="completed", replicate=0, **result):
     run_id = repo.create_run(
         run_config(
             experiment_id=experiment_id,
@@ -32,7 +32,7 @@ def _add(repo, experiment_id, model, arm, res, answer, permuted=False, status="c
             permuted=permuted,
             answer=answer,
             task="task",
-            replicate=0,
+            replicate=replicate,
         )
     )
     fields = {"status": status, "tokens_in": 100, "tokens_out": 20, "n_tests": 2, "wall_time_s": 5.0, **result}
@@ -47,8 +47,8 @@ def _seed(db):
     experiment_id = _experiment(repo)
     _add(repo, experiment_id, "small", "baseline", True, True)
     _add(repo, experiment_id, "small", "baseline", False, False, permuted=True)
-    _add(repo, experiment_id, "small", "baseline", True, False, permuted=True)
-    _add(repo, experiment_id, "small", "baseline", None, True, status="error")
+    _add(repo, experiment_id, "small", "baseline", True, False, permuted=True, replicate=1)
+    _add(repo, experiment_id, "small", "baseline", None, True, status="error", replicate=3)
     _add(repo, experiment_id, "small", "wrong_domain_skills", False, True, control_degenerate=True)
     _add(repo, experiment_id, "large", "baseline", True, True)
     return repo, experiment_id
@@ -63,6 +63,8 @@ def test_report_rows_per_model_arm(db):
     assert set(rows) == {("small", "baseline"), ("small", "wrong_domain_skills"), ("large", "baseline")}
     baseline = rows[("small", "baseline")]
     assert baseline["n_runs"] == 4
+    assert baseline["attempts"]["n_attempts"] == 4
+    assert baseline["attempts"]["errored_attempts"] == 1
     assert baseline["n_completed"] == 3
     assert (baseline["type1"]["n"], baseline["type1"]["k"]) == (2, 1)
     assert baseline["power"]["n"] == 1
@@ -82,7 +84,8 @@ def test_write_report_files(db, tmp_path):
     with (tmp_path / "out" / "summary.csv").open(encoding="utf-8", newline="") as handle:
         table = list(csv.DictReader(handle))
     assert len(table) == 3
-    assert {"model", "arm", "type1_rate", "type1_ci_low", "type1_ci_high", "cost_cost_per_correct"} <= set(table[0])
+    expected = {"model", "arm", "type1_rate", "type1_ci_low", "type1_ci_high", "attempts_n_attempts"}
+    assert expected | {"cost_n_tests_dist", "truncation_runs_truncated"} <= set(table[0])
     markdown = (tmp_path / "out" / "summary.md").read_text(encoding="utf-8")
     assert "report_test" in markdown
     assert "wrong_domain_skills (control_degenerate)" in markdown
@@ -102,7 +105,8 @@ def test_completed_runs_keys_only_completed(db):
 
     assert ("small", "baseline", "task", "H", 0, True) in keys
     assert ("small", "baseline", "task", "H", 0, False) in keys
-    assert len(keys) == 4
+    assert ("small", "baseline", "task", "H", 1, True) in keys
+    assert len(keys) == 5
     assert repo.completed_runs(str(uuid.uuid4())) == set()
 
 

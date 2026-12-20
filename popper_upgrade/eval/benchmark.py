@@ -7,6 +7,8 @@ from pathlib import Path
 from popper.benchmark import discovery_bench_hypothesis
 from popper.utils import DiscoveryBenchDataLoader
 
+from popper_upgrade.answers.items import read_verdicts
+from popper_upgrade.answers.manifest import recorded_data_sha256
 from popper_upgrade.eval.permute import custom_factory
 
 GENDER_TASK = "gender_bias"
@@ -91,6 +93,8 @@ def discoverybench_examples(path, tasks, per_task=None, sample=None):
 
 def gender_examples(hypotheses, data_dir, permutable, task=GENDER_TASK, domain=GENDER_DOMAIN):
     factory = functools.partial(custom_factory, str(data_dir), permutable)
+    verdicts = read_verdicts(data_dir)
+    data_sha256 = recorded_data_sha256(data_dir)
     examples = []
     for hypothesis in hypotheses:
         base = {
@@ -100,7 +104,8 @@ def gender_examples(hypotheses, data_dir, permutable, task=GENDER_TASK, domain=G
             "hypothesis_id": hypothesis.get("id"),
             "factory": factory,
             "datasets": sorted(permutable),
+            "data_sha256": data_sha256,
         }
         examples.append({**base, "answer": False, "permuted": True})
-        examples.append({**base, "answer": None, "permuted": False, "replicates": 1})
+        examples.append({**base, "answer": verdicts.get(hypothesis["text"]), "permuted": False, "replicates": 1})
     return examples

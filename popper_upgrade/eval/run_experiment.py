@@ -7,6 +7,7 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 
+from popper_upgrade.answers.manifest import recorded_data_sha256
 from popper_upgrade.db.registry_repo import prompt_hash
 from popper_upgrade.eval.benchmark import discoverybench_examples, gender_examples
 from popper_upgrade.eval.controls import flags_for_arm, source_for_arm
@@ -22,7 +23,6 @@ from popper_upgrade.eval.spec import (
     source_parts,
 )
 from popper_upgrade.models import ServingError, check_environment, popper_kwargs_for, serving_for
-from popper_upgrade.reviewer.reviewer import REVIEWER_SYSTEM_PROMPT
 from popper_upgrade.run import (
     build_agents,
     default_data_dir,
@@ -31,18 +31,12 @@ from popper_upgrade.run import (
     uses_guided_extraction,
 )
 from popper_upgrade.session import RunSession
-from popper_upgrade.skills.curator import CURATOR_SYSTEM_PROMPT
-from popper_upgrade.skills.extractor import EXTRACTOR_SYSTEM_PROMPT
+from popper_upgrade.skills.prompts import PROMPTS
 
 EXIT_SERVER_EXITED = 4
 HEALTH_PATH = "/v1/models"
 HTTP_OK = 200
 EXPERIMENT_NAMESPACE = uuid.UUID("5d3c1c53-7a55-4c4e-9a64-3c2f0b4f6b0a")
-PROMPTS = {
-    "curator": CURATOR_SYSTEM_PROMPT,
-    "reviewer": REVIEWER_SYSTEM_PROMPT,
-    "extractor": EXTRACTOR_SYSTEM_PROMPT,
-}
 
 
 class ServerExited(ServingError):
@@ -52,6 +46,17 @@ class ServerExited(ServingError):
 LEARNING_FAILED = "learning failed"
 FAILURE_NUMERATOR = 4
 FAILURE_DENOMINATOR = 5
+MIN_REVIEWS = 20
+MAX_FIRST_APPROVAL_PERCENT = 5
+MAX_UNREVIEWED_PERCENT = 20
+MIN_UNREVIEWED = 5
+MAX_CURATOR_ERROR_PERCENT = 20
+MIN_CURATOR_ERRORS = 3
+LEARN_RETRIES = 2
+RECOVERY = (
+    "start again with a fresh work directory (move bundle/ aside) \u2014 "
+    "failed learn runs are recorded as completed and are not retried"
+)
 
 
 class LearningFailed(ValueError):
@@ -155,9 +160,11 @@ def build_examples(spec, source, data_dir, per_task=None, tasks=None, sampled=Tr
     return examples
 
 
-def experiment_id_for(spec, snapshot_id, per_task=None, phase=None):
+def experiment_id_for(spec, snapshot_id, per_task=None, phase=None, data_sha256=None):
     body = {key: value for key, value in spec.to_dict().items() if key != "models"}
     body["per_task"] = per_task
+    if data_sha256:
+        body["data_sha256"] = data_sha256
     canonical = json.dumps(body, sort_keys=True)
     prefix = f"{phase}:" if phase else ""
     return str(uuid.uuid5(EXPERIMENT_NAMESPACE, f"{prefix}{snapshot_id}:{canonical}"))
@@ -170,7 +177,9 @@ def _model_entry(source, name):
     return model
 
 
-def _open_experiment(sink, spec, experiment_id, per_task, **extra):
+def _open_experiment(sink, spec, experiment_id, per_task, data_sha256=None, **extra):
+    if data_sha256:
+        extra["data_sha256"] = data_sha256
     sink.create_experiment(
         {
             "id": experiment_id,
@@ -181,8 +190,32 @@ def _open_experiment(sink, spec, experiment_id, per_task, **extra):
     )
 
 
+def _learn_failures(sink, learn_id):
+    read = getattr(sink, "failed_runs", None)
+    return read(learn_id) if read is not None else {}
+
+
+def _may_start_learn_run(run, context):
+    if context["stop_requested"] is not None and context["stop_requested"]():
+        return False
+    if context["budget"] is not None and not context["budget"].may_start("learn", run.arm):
+        return False
+    _require_alive(context)
+    return True
+
+
+def _raise_unfinished_learning(failures, total):
+    errors = sorted({str(error or 'no error recorded') for error in failures.values()})
+    raise LearningFailed(
+        f"{len(failures)} of {total} learn hypotheses have no completed run after {1 + LEARN_RETRIES} attempts "
+        f"each ({'; '.join(errors)}); not freezing a library learned from the rest; "
+        "fix the cause and start again to retry them"
+    )
+
+
 def _learn_phase(spec, learning, model_row, examples, popper_kwargs, environment, base_id, per_task, counter, context):
-    learn_id = experiment_id_for(spec, base_id, per_task, "learn")
+    data_sha256 = context.get("data_sha256")
+    learn_id = experiment_id_for(spec, base_id, per_task, "learn", data_sha256)
     _open_experiment(
         learning.sink,
         spec,
@@ -191,33 +224,41 @@ def _learn_phase(spec, learning, model_row, examples, popper_kwargs, environment
         phase="learn",
         base_snapshot_id=base_id,
         planned_runs={LEARN_ARM: len(examples)},
+        data_sha256=data_sha256,
     )
     done = learning.sink.completed_runs(learn_id)
     resolver, recorder = session_wiring(learning.source)
     agents = None
+    stopped = False
     for run in expand_learning(spec, model_row, examples, popper_kwargs, environment, learn_id, base_id):
         if run_identity(run) in done:
             continue
-        if context["stop_requested"] is not None and context["stop_requested"]():
+        for _ in range(1 + (LEARN_RETRIES if context["learning_stops"] else 0)):
+            if not _may_start_learn_run(run, context):
+                stopped = True
+                break
+            if agents is None:
+                agents = build_agents(popper_kwargs, True, True, True, uses_guided_extraction(model_row))
+            curator, reviewer, extractor = agents
+            RunSession(
+                run,
+                learning.source,
+                learning.sink,
+                curator,
+                reviewer,
+                extractor,
+                context["trajectory_dir"],
+                prompt_version_resolver=resolver,
+                usage_recorder=recorder,
+                usage=counter,
+            ).run()
+            if run_identity(run) not in _learn_failures(learning.sink, learn_id):
+                break
+        if stopped:
             break
-        if context["budget"] is not None and not context["budget"].may_start("learn", run.arm):
-            break
-        _require_alive(context)
-        if agents is None:
-            agents = build_agents(popper_kwargs, True, True, True, uses_guided_extraction(model_row))
-        curator, reviewer, extractor = agents
-        RunSession(
-            run,
-            learning.source,
-            learning.sink,
-            curator,
-            reviewer,
-            extractor,
-            context["trajectory_dir"],
-            prompt_version_resolver=resolver,
-            usage_recorder=recorder,
-            usage=counter,
-        ).run()
+    failures = _learn_failures(learning.sink, learn_id)
+    if failures and not stopped and context["learning_stops"]:
+        _raise_unfinished_learning(failures, len(examples))
     return learn_id
 
 
@@ -233,21 +274,68 @@ def _check_learning(learning, base, learn_id):
         return
     scope = "every learn run" if len(failures) == len(errors) else f"{len(failures)} of {len(errors)} learn runs"
     raise LearningFailed(
-        f"skill extraction failed on {scope} ({failures[0]}); not freezing an empty library; "
-        "start again with a fresh work directory (move bundle/ aside) \u2014 "
-        "failed learn runs are recorded as completed and are not retried"
+        f"skill extraction failed on {scope} ({failures[0]}); not freezing an empty library; {RECOVERY}"
     )
 
 
-def _check_finished_learning(learning, base, learn_id, learn_examples):
+def _check_learning_health(summary):
+    unreviewed = summary.get("unreviewed", 0)
+    designs = len(summary["reviews"]) + unreviewed
+    if (
+        flags_for_arm(LEARN_ARM)[1]
+        and unreviewed >= MIN_UNREVIEWED
+        and unreviewed * 100 > designs * MAX_UNREVIEWED_PERCENT
+    ):
+        raise LearningFailed(
+            f"the reviewer was unavailable for {unreviewed} of {designs} designs in the learn runs "
+            f"({summary.get('reviewer_errors', 0)} failed review calls), over {MAX_UNREVIEWED_PERCENT}%; "
+            f"those designs passed through unreviewed; {RECOVERY}"
+        )
+    errors = summary.get("curator_errors", 0)
+    if errors >= MIN_CURATOR_ERRORS and errors * 100 > summary["candidates"] * MAX_CURATOR_ERROR_PERCENT:
+        raise LearningFailed(
+            f"the curator failed on {errors} of {summary['candidates']} candidate skills in the learn runs, "
+            f"over {MAX_CURATOR_ERROR_PERCENT}%; {RECOVERY}"
+        )
+
+
+def _check_learning_yield(learning, base, learn_id):
+    summary = learning.sink.learn_summary(learn_id)
+    _check_learning_health(summary)
+    gained = {skill.id for skill in learning.source.list_skills()} - {skill.id for skill in base.list_skills()}
+    if not gained:
+        raise LearningFailed(
+            f"learning gained no skills: {summary['candidates']} candidates proposed, 0 approved; "
+            f"the skill arms would equal the baseline; {RECOVERY}"
+        )
+    reviews = summary["reviews"]
+    if not flags_for_arm(LEARN_ARM)[1] or len(reviews) < MIN_REVIEWS:
+        return
+    first = [review for review in reviews if review["attempt"] == 1]
+    approved = sum(1 for review in first if review["approved"])
+    if approved * 100 < len(first) * MAX_FIRST_APPROVAL_PERCENT:
+        raise LearningFailed(
+            f"the reviewer approved {approved} of {len(first)} first attempts ({len(reviews)} design reviews) "
+            f"in the learn runs, under {MAX_FIRST_APPROVAL_PERCENT}%; the review gate is not discriminating; "
+            f"{RECOVERY}"
+        )
+
+
+def _check_learn_outcome(learning, base, learn_id, learning_stops):
+    _check_learning(learning, base, learn_id)
+    if learning_stops:
+        _check_learning_yield(learning, base, learn_id)
+
+
+def _check_finished_learning(learning, base, learn_id, learn_examples, learning_stops=True):
     if learn_examples and len(learning.sink.completed_runs(learn_id)) >= len(learn_examples):
-        _check_learning(learning, base, learn_id)
+        _check_learn_outcome(learning, base, learn_id, learning_stops)
 
 
 def _run_one(run, spec, source, sink, agents, counter, context, resolver):
     flags = flags_for_arm(run.arm)
     if flags not in agents:
-        agents[flags] = build_agents(run.popper_kwargs, flags[0], flags[1], False)
+        agents[flags] = build_agents(run.popper_kwargs, flags[0], flags[1], False, uses_guided_extraction(run.model))
     curator, reviewer, extractor = agents[flags]
     arm_source = source_for_arm(run.arm, source, spec.permutation_seeds[run.replicate], run.popper_kwargs["domain"])
     return RunSession(
@@ -335,7 +423,7 @@ def run_single(
         spec_path, model, source, environment, tasks, replicates, per_task, data_dir
     )
     check_snapshot_isolation(source, {example["hypothesis"] for example in examples})
-    experiment_id = experiment_id_for(spec, source.snapshot_id, per_task)
+    experiment_id = experiment_id_for(spec, source.snapshot_id, per_task, data_sha256=recorded_data_sha256(data_dir))
     popper_kwargs = {**popper_kwargs_for(model_row, port), "plot_agent_architecture": False}
     key = tuple(run_key)
     runs = expand(spec, model_row, examples, popper_kwargs, environment, experiment_id, source.snapshot_id)
@@ -369,6 +457,7 @@ def run_experiment(
     before_stop=None,
     after_freeze=None,
     test_examples_limit=None,
+    learning_stops=True,
 ):
     spec, model_row, examples, data_dir = _plan(
         spec_path, model, source, environment, tasks, replicates, per_task, data_dir, test_examples_limit
@@ -382,6 +471,7 @@ def run_experiment(
         if not learn_examples:
             raise ValueError(f"{spec.name} has no examples for its train tasks")
     base_id = source.snapshot_id
+    data_sha256 = recorded_data_sha256(data_dir)
     planned = planned_counts(spec, examples)
     if budget is not None:
         plan = {"evaluate": planned}
@@ -390,10 +480,16 @@ def run_experiment(
         budget.begin(plan, spec_path, model_row)
     experiment_id = None
     if not learn_examples:
-        experiment_id = experiment_id_for(spec, base_id, per_task)
-        _open_experiment(sink, spec, experiment_id, per_task, planned_runs=planned)
+        experiment_id = experiment_id_for(spec, base_id, per_task, data_sha256=data_sha256)
+        _open_experiment(sink, spec, experiment_id, per_task, planned_runs=planned, data_sha256=data_sha256)
     trajectory_dir = trajectory_dir or default_trajectory_dir()
-    _check_finished_learning(learning, source, experiment_id_for(spec, base_id, per_task, "learn"), learn_examples)
+    _check_finished_learning(
+        learning,
+        source,
+        experiment_id_for(spec, base_id, per_task, "learn", data_sha256),
+        learn_examples,
+        learning_stops,
+    )
     with serving_for(model_row, log_dir) as counter:
         failure = None
         try:
@@ -407,25 +503,35 @@ def run_experiment(
                 "counter": counter,
                 "alive": _liveness(counter, model_row),
                 "started": 0,
+                "data_sha256": data_sha256,
+                "learning_stops": learning_stops,
             }
             if learn_examples:
                 learn_id = _learn_phase(
-                    spec, learning, model_row, learn_examples, popper_kwargs, environment, base_id, per_task, counter,
+                    spec,
+                    learning,
+                    model_row,
+                    learn_examples,
+                    popper_kwargs,
+                    environment,
+                    base_id,
+                    per_task,
+                    counter,
                     context,
                 )
                 if (stop_requested is not None and stop_requested()) or (budget is not None and budget.exhausted):
                     return learn_id
-                _check_learning(learning, source, learn_id)
+                _check_learn_outcome(learning, source, learn_id, learning_stops)
                 source = learning.freeze(learn_id)
                 check_snapshot_isolation(source, {example["hypothesis"] for example in examples})
-                experiment_id = experiment_id_for(spec, source.snapshot_id, per_task)
+                experiment_id = experiment_id_for(spec, source.snapshot_id, per_task, data_sha256=data_sha256)
                 extra = {
                     "phase": "evaluate",
                     "base_snapshot_id": base_id,
                     "learn_experiment_id": learn_id,
                     "planned_runs": planned,
                 }
-                _open_experiment(sink, spec, experiment_id, per_task, **extra)
+                _open_experiment(sink, spec, experiment_id, per_task, data_sha256=data_sha256, **extra)
                 if after_freeze is not None:
                     after_freeze()
             _evaluate_phase(

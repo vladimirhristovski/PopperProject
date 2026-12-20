@@ -80,7 +80,29 @@ def test_permute_seed_identical_across_arms():
     for run in runs:
         by_slot.setdefault((run.permuted, run.replicate), set()).add(run.permute_seed)
         assert run.data_loader_factory() == ("loader", run.permute_seed)
-    assert by_slot == {(True, 0): {11}, (True, 1): {12}, (True, 2): {13}, (False, 0): {None}}
+    assert by_slot == {(True, 0): {11000}, (True, 1): {12000}, (True, 2): {13000}, (False, 0): {None}}
+
+
+def test_each_permuted_hypothesis_and_replicate_gets_its_own_seed_shared_by_the_arms():
+    spec = _spec()
+    examples = [
+        {"task": "test_task", "domain": "social science", "factory": _factory, "hypothesis": f"H{i}", "answer": False}
+        | {"permuted": flag, **({} if flag else {"replicates": 1})}
+        for i in range(4)
+        for flag in (True, False)
+    ]
+
+    runs = _expand_many(spec, examples)
+
+    seeds = {}
+    for run in runs:
+        if run.permuted:
+            seeds.setdefault((run.hypothesis, run.replicate), set()).add(run.permute_seed)
+    assert len(seeds) == 12 and all(len(value) == 1 for value in seeds.values())
+    assert len({next(iter(value)) for value in seeds.values()}) == 12
+    assert {next(iter(seeds[(f"H{i}", r)])) for i in range(4) for r in range(3)} >= {11000, 11001, 11002, 11003}
+    assert {run.permute_seed for run in runs if not run.permuted} == {None}
+    assert {run.data_loader_factory() for run in runs if not run.permuted} == {("loader", None)}
 
 
 def _many_examples(count=7):
@@ -260,25 +282,28 @@ def test_qwen_round_spec_uses_the_baseline_hypotheses_and_parameters():
     assert spec.train_tasks == ["gender_bias_train"]
 
 
-def test_qwen_round_expands_to_90_evaluation_and_5_learning_runs():
+def test_qwen_round_expands_to_150_evaluation_and_5_learning_runs():
     spec, hypotheses, test, train = _qwen_round()
     assert len(spec.permutation_seeds) == 5
 
     for model in spec.models:
         runs = expand(spec, {"name": model}, test, {}, "cluster", "exp", "snap")
-        assert len(runs) == 90
+        assert len(runs) == 150
         per_slot = Counter((run.hypothesis, run.arm, run.permuted) for run in runs)
-        assert set(per_slot.values()) == {5, 1} and len(per_slot) == 5 * 3 * 2
+        assert set(per_slot.values()) == {5} and len(per_slot) == 5 * 3 * 2
         covered = {(run.hypothesis, run.arm) for run in runs}
         assert covered == {(h["text"], arm) for h in hypotheses for arm in QWEN_ARMS}
-        assert Counter(run.permuted for run in runs) == {False: 75, True: 15}
+        assert Counter(run.permuted for run in runs) == {False: 75, True: 75}
         assert {run.replicate for run in runs if not run.permuted} == set(range(5))
-        assert {run.replicate for run in runs if run.permuted} == {0}
-        assert {run.permute_seed for run in runs if run.permuted} == {201}
+        assert {run.replicate for run in runs if run.permuted} == set(range(5))
+        seeds = {(run.hypothesis, run.replicate): run.permute_seed for run in runs if run.permuted}
+        assert len(seeds) == 25 and len(set(seeds.values())) == 25
+        assert {seed // 1000 for seed in seeds.values()} == {201, 202, 203, 204, 205}
+        assert {run.permute_seed for run in runs if not run.permuted} == {None}
         assert {run.popper_kwargs["domain"] for run in runs} == {"social science"}
         assert {run.learn for run in runs} == {False}
         assert {run.configure_kwargs["aggregate_test"] for run in runs} == {"E-value"}
-    assert planned_counts(spec, test) == dict.fromkeys(QWEN_ARMS, 30)
+    assert planned_counts(spec, test) == dict.fromkeys(QWEN_ARMS, 50)
 
     learning = expand_learning(spec, {"name": "qwen-large"}, train, {}, "cluster", "learn", "snap")
     assert len(learning) == 5
@@ -303,7 +328,7 @@ def test_per_task_does_not_truncate_gender_test_examples_unless_the_smoke_limit_
     registry = SimpleNamespace(
         registry={
             "hypothesis_sets": {"gender_v1": hypotheses},
-            "datasets": [{"name": "bbq", "permutable_columns": ["question"]}],
+            "datasets": [{"name": "bbq_answers", "permutable_columns": ["chosen_option"]}],
         }
     )
 

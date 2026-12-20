@@ -2,12 +2,17 @@ import json
 import os
 import socket
 import threading
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from popper_upgrade.serving.pricing import cost_usd, usage_parts, worst_case_cost
+from popper_upgrade.serving.repair import repair_chat_body
+from popper_upgrade.serving.stream import finish_reason_of, is_event_stream, read_stream, with_stream_usage
 
 LOCAL_HOST = "127.0.0.1"
+CHAT_PATH = "/v1/chat/completions"
+LENGTH_FINISH = "length"
 PROXY_TIMEOUT_ENV = "POPPER_PROXY_TIMEOUT_S"
 DEFAULT_PROXY_TIMEOUT_S = 1800.0
 
@@ -32,6 +37,7 @@ class UsageCounter:
         self._cache_write = None
         self._cost = None
         self._total_cost = 0.0
+        self._finishes = {}
         self.pricing = pricing
         self.port = None
         self.upstream_port = None
@@ -77,6 +83,20 @@ class UsageCounter:
             return
         self.add(usage)
 
+    def record_finish(self, reason):
+        if not isinstance(reason, str) or not reason:
+            return
+        with self._lock:
+            self._finishes[reason] = self._finishes.get(reason, 0) + 1
+
+    def finish_snapshot(self):
+        with self._lock:
+            return dict(self._finishes)
+
+    def truncated_calls(self):
+        with self._lock:
+            return self._finishes.get(LENGTH_FINISH, 0)
+
     def set_limit(self, limit_usd):
         with self._lock:
             self._limit = limit_usd
@@ -115,6 +135,7 @@ class UsageCounter:
             self._cache_read = None
             self._cache_write = None
             self._cost = None
+            self._finishes = {}
         if self.error_log is not None:
             self.error_log.mark()
 
@@ -130,23 +151,19 @@ def read_usage(body):
     return data.get("usage") if isinstance(data, dict) else None
 
 
+def read_finish_reason(body):
+    try:
+        return finish_reason_of(json.loads(body))
+    except (TypeError, ValueError):
+        return None
+
+
 def error_body(status, message, kind="api_error"):
     return json.dumps({"error": {"message": message, "type": kind, "code": status}}).encode()
 
 
-def is_streaming(body):
-    try:
-        data = json.loads(body)
-    except (TypeError, ValueError):
-        return False
-    return isinstance(data, dict) and data.get("stream") is True
-
-
 def reached_provider(error):
     return not isinstance(getattr(error, "reason", None), ConnectionRefusedError | socket.gaierror)
-
-
-STREAMING_REFUSAL = "streaming is not supported for paid models because its usage cannot be metered"
 
 
 def _make_handler(upstream, counter, rewrite_request, rewrite_response, headers):
@@ -170,17 +187,38 @@ def _make_handler(upstream, counter, rewrite_request, rewrite_response, headers)
                 print(f"  [proxy] {method} {self.path} failed: {e}")
                 if body is not None and reached_provider(e):
                     counter.charge_worst_case(body, f"upstream failed: {e}")
+                if isinstance(e, urllib.error.HTTPError):
+                    self._relay_error(e)
+                    return
                 self.send_response(502)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            counter.record(read_usage(resp_body), body)
-            resp_body = rewrite_response(resp_body)
+            if is_event_stream(resp_type):
+                usage, finish = read_stream(resp_body)
+            else:
+                usage, finish = read_usage(resp_body), read_finish_reason(resp_body)
+                resp_body = rewrite_response(repair_chat_body(resp_body))
+            counter.record(usage, body)
+            counter.record_finish(finish)
             self.send_response(status)
             self.send_header("Content-Type", resp_type)
             self.send_header("Content-Length", str(len(resp_body)))
             self.end_headers()
             self.wfile.write(resp_body)
+
+        def _relay_error(self, error):
+            try:
+                payload = error.read()
+            except Exception:
+                payload = b""
+            self.send_response(error.code)
+            content_type = error.headers.get("Content-Type") if error.headers is not None else None
+            if content_type:
+                self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
 
         def do_GET(self):
             self._relay("GET", None)
@@ -198,9 +236,8 @@ def _make_handler(upstream, counter, rewrite_request, rewrite_response, headers)
             if counter.over_limit():
                 self._refuse(429, counter.limit_message(), "budget_exceeded")
                 return
-            if counter.pricing and is_streaming(body):
-                self._refuse(400, STREAMING_REFUSAL, "invalid_request_error")
-                return
+            if self.path == CHAT_PATH:
+                body = with_stream_usage(body)
             self._relay("POST", rewrite_request(self.path, body))
 
     return _RelayHandler
