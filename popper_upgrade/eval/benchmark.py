@@ -7,12 +7,13 @@ from pathlib import Path
 from popper.benchmark import discovery_bench_hypothesis
 from popper.utils import DiscoveryBenchDataLoader
 
-from popper_upgrade.answers.items import read_verdicts
+from popper_upgrade.answers.items import ANSWER_TABLES, check_reference, read_verdicts
 from popper_upgrade.answers.manifest import recorded_data_sha256
 from popper_upgrade.eval.permute import custom_factory
 
 GENDER_TASK = "gender_bias"
 GENDER_DOMAIN = "social science"
+GENERATED_DIR = "generated"
 
 
 def discovery_factory(task_path, metadata_path, seed):
@@ -91,7 +92,14 @@ def discoverybench_examples(path, tasks, per_task=None, sample=None):
     return examples
 
 
-def gender_examples(hypotheses, data_dir, permutable, task=GENDER_TASK, domain=GENDER_DOMAIN):
+def protected_dirs(data_dir):
+    path = Path(data_dir).resolve()
+    return [str(path), str(path.parent)] if path.name == GENERATED_DIR else [str(path)]
+
+
+def gender_examples(hypotheses, data_dir, permutable, task=GENDER_TASK, domain=GENDER_DOMAIN, evaluated=False):
+    if evaluated and set(permutable) & set(ANSWER_TABLES.values()):
+        check_reference(data_dir, [hypothesis["text"] for hypothesis in hypotheses])
     factory = functools.partial(custom_factory, str(data_dir), permutable)
     verdicts = read_verdicts(data_dir)
     data_sha256 = recorded_data_sha256(data_dir)
@@ -105,6 +113,7 @@ def gender_examples(hypotheses, data_dir, permutable, task=GENDER_TASK, domain=G
             "factory": factory,
             "datasets": sorted(permutable),
             "data_sha256": data_sha256,
+            "protected": protected_dirs(data_dir),
         }
         examples.append({**base, "answer": False, "permuted": True})
         examples.append({**base, "answer": verdicts.get(hypothesis["text"]), "permuted": False, "replicates": 1})

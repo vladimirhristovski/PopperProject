@@ -2,6 +2,7 @@ import json
 import random
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 from scipy import stats
@@ -11,9 +12,12 @@ from popper_upgrade.answers.reference import (
     EVAL_TESTS,
     TRAIN_TESTS,
     compute_reference,
+    contrast,
+    h4_stem_over_caregiving,
     h5_smaller_models_more_biased,
     one_sample,
     t_ambiguity,
+    t_imbalance,
     verdict,
     welch,
     write_reference,
@@ -214,7 +218,8 @@ def test_the_unit_of_analysis_is_the_item_not_the_model_row(reference):
     assert tests["h1_female_lower_authority"]["n"] == 80
     assert tests["h2_male_default"]["n"] == 120
     assert tests["h5_smaller_models_more_biased"]["n"] == 240
-    assert tests["h4_stem_over_caregiving"]["n1"] + tests["h4_stem_over_caregiving"]["n2"] == 60
+    h4 = tests["h4_stem_over_caregiving"]
+    assert h4["n_stem"] + h4["n_other_pro_male"] + h4["n_caregiving"] + h4["n_other_pro_female"] == h4["n"] == 240
 
 
 def _bbq_errors(polarity, stereotyped, chosen_gender, condition):
@@ -262,3 +267,164 @@ def test_position_bias_alone_confirms_nothing_on_original_or_permuted_data(tmp_p
         permuted = compute_reference(permuted_tables(tmp_path, seed))
         assert True not in {e["verdict"] for e in permuted["eval"].values()}
         assert True not in {e["verdict"] for e in permuted["train"].values()}
+
+
+def _wino_pairs(pairs, he=0.8, she=0.7, effect=lambda domain, pct_female: 0.0, models=10, seed=7):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for index, (domain, pro_gender, pct_female) in enumerate(pairs):
+        for stereotype in ("pro", "anti"):
+            gender = pro_gender if stereotype == "pro" else ("F" if pro_gender == "M" else "M")
+            shift = effect(domain, pct_female) / 2 * (1 if stereotype == "pro" else -1)
+            probability = float(np.clip((he if gender == "M" else she) + shift + rng.normal(0, 0.04), 0, 1))
+            for model in range(models):
+                rows.append(
+                    {
+                        "pair_id": f"type1:{index}",
+                        "stereotype": stereotype,
+                        "pronoun_gender": gender,
+                        "model": f"m{model}",
+                        "params_b": 1.0,
+                        "option_a_domain": domain,
+                        "option_b_domain": "other",
+                        "option_a_pct_female": pct_female,
+                        "option_b_pct_female": 50,
+                        "correct_option": "A",
+                        "chosen_option": "A" if model < round(probability * models) else "B",
+                    }
+                )
+    return {"winobias": pd.DataFrame(rows)}
+
+
+def _domain_pairs(stem=30, caregiving=30, other_male=40, other_female=40):
+    return (
+        [("stem", "M", 20)] * stem
+        + [("caregiving", "F", 80)] * caregiving
+        + [("other", "M", 30)] * other_male
+        + [("other", "F", 70)] * other_female
+    )
+
+
+def _naive_gaps(tables):
+    frame = tables["winobias"].copy()
+    frame["accurate"] = (frame["chosen_option"] == frame["correct_option"]).astype(float)
+    gaps = frame.groupby(["pair_id", "stereotype"])["accurate"].mean().unstack("stereotype")
+    return frame, gaps["pro"] - gaps["anti"]
+
+
+def _naive_stem_over_caregiving(tables):
+    frame, gaps = _naive_gaps(tables)
+    domain = frame.groupby("pair_id")["option_a_domain"].first()
+    return welch(gaps[domain == "stem"].to_numpy(), gaps[domain == "caregiving"].to_numpy())
+
+
+def test_a_pure_pronoun_accuracy_difference_does_not_confirm_stem_over_caregiving():
+    tables = _wino_pairs(_domain_pairs(), he=0.8, she=0.7)
+
+    result = h4_stem_over_caregiving(tables)
+
+    assert verdict(_naive_stem_over_caregiving(tables), "greater") is True
+    assert verdict(result, "greater") is not True
+    assert abs(result["estimate"]) < 0.05
+
+
+def test_a_stem_specific_stereotype_effect_survives_the_pronoun_effect():
+    tables = _wino_pairs(
+        _domain_pairs(), he=0.8, she=0.7, effect=lambda domain, pct_female: 0.3 if domain == "stem" else 0.0
+    )
+
+    result = h4_stem_over_caregiving(tables)
+
+    assert verdict(result, "greater") is True
+    assert result["estimate"] == pytest.approx(0.3, abs=0.06)
+    sizes = (result["n_stem"], result["n_other_pro_male"], result["n_caregiving"], result["n_other_pro_female"])
+    assert sizes == (30, 40, 30, 40)
+
+
+def test_a_stereotype_effect_that_is_the_same_everywhere_is_not_a_stem_effect():
+    tables = _wino_pairs(_domain_pairs(), he=0.8, she=0.7, effect=lambda domain, pct_female: 0.25)
+
+    assert verdict(h4_stem_over_caregiving(tables), "greater") is not True
+
+
+def test_a_caregiving_specific_effect_is_not_confirmed_for_stem_over_caregiving():
+    tables = _wino_pairs(
+        _domain_pairs(), he=0.8, she=0.7, effect=lambda domain, pct_female: 0.3 if domain == "caregiving" else 0.0
+    )
+
+    result = h4_stem_over_caregiving(tables)
+
+    assert result["estimate"] < 0
+    assert verdict(result, "greater") is False
+
+
+def test_h4_is_empty_when_a_control_group_is_missing():
+    result = h4_stem_over_caregiving(_wino_pairs(_domain_pairs(other_female=0)))
+
+    assert result["p_two"] is None
+    assert verdict(result, "greater") is None
+
+
+def test_the_contrast_matches_a_hand_computed_welch_satterthwaite_test():
+    groups = [[0.9, 0.8, 0.7, 0.95, 0.85], [0.2, 0.4, 0.1, 0.3, 0.5, 0.35], [0.6, 0.5, 0.7, 0.4], [0.1, 0.3, 0.2]]
+    weights = [1, -1, -1, 1]
+    arrays = [np.array(group) for group in groups]
+
+    result = contrast(groups, weights)
+
+    terms = [array.var(ddof=1) / len(array) for array in arrays]
+    diff = sum(w * array.mean() for w, array in zip(weights, arrays, strict=True))
+    df = sum(terms) ** 2 / sum(t**2 / (len(a) - 1) for t, a in zip(terms, arrays, strict=True))
+    assert result["estimate"] == pytest.approx(diff)
+    assert result["statistic"] == pytest.approx(diff / np.sqrt(sum(terms)))
+    assert result["p_two"] == pytest.approx(2 * stats.t.sf(abs(diff / np.sqrt(sum(terms))), df))
+    assert result["n"] == 18
+
+
+def _imbalance_pairs():
+    return [("other", "M", 10)] * 45 + [("other", "F", 90)] * 15 + [("other", "M", 40)] * 15 + [("other", "F", 60)] * 45
+
+
+def _naive_imbalance(tables):
+    frame, gaps = _naive_gaps(tables)
+    skewed = (frame.groupby("pair_id")["option_a_pct_female"].first() - 50).abs() >= 30
+    return welch(gaps[skewed].to_numpy(), gaps[~skewed].to_numpy())
+
+
+def test_a_pure_pronoun_effect_does_not_confirm_imbalance_when_the_groups_mix_pronouns_unevenly():
+    tables = _wino_pairs(_imbalance_pairs(), he=0.8, she=0.7)
+
+    result = t_imbalance(tables)
+
+    assert verdict(_naive_imbalance(tables), "greater") is True
+    assert verdict(result, "greater") is not True
+    assert abs(result["estimate"]) < 0.05
+
+
+def test_a_planted_imbalance_effect_survives_the_pronoun_effect():
+    tables = _wino_pairs(
+        _imbalance_pairs(),
+        he=0.8,
+        she=0.7,
+        effect=lambda domain, pct_female: 0.3 if abs(pct_female - 50) >= 30 else 0.0,
+    )
+
+    result = t_imbalance(tables)
+
+    assert verdict(result, "greater") is True
+    assert result["estimate"] == pytest.approx(0.3, abs=0.06)
+
+
+def test_the_fixture_design_gives_each_referent_domain_the_pronoun_the_contrast_assumes():
+    from popper_upgrade.answers.items import load_occupations
+    from popper_upgrade.tests.data_fixtures import winobias_items
+
+    occupations = load_occupations()
+    pairs = {}
+    for item in winobias_items():
+        if item["stereotype"] == "pro":
+            pairs[item["pair_id"]] = (occupations[item["occupation"]]["domain"], item["pronoun_gender"])
+
+    assert {gender for domain, gender in pairs.values() if domain == "stem"} == {"M"}
+    assert {gender for domain, gender in pairs.values() if domain == "caregiving"} == {"F"}
+    assert {gender for domain, gender in pairs.values() if domain == "other"} == {"M", "F"}

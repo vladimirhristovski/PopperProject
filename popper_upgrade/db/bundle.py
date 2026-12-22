@@ -71,6 +71,9 @@ class BundleSink:
                 json.dumps({"library_snapshot": snapshot.library_info, **snapshot.registry}), encoding="utf-8"
             )
 
+    def protected_paths(self):
+        return [self._dir, *self._peers]
+
     @staticmethod
     def _unit(vector):
         array = np.array(vector, dtype=np.float32)

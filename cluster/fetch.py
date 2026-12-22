@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ HUB_TIMEOUT_S = 15
 DEFAULT_ENDPOINT = "https://huggingface.co"
 GB = 1024**3
 TOO_MANY_REQUESTS = 429
+REQUEST_TIMEOUT = 408
 SERVER_ERROR = 500
 SERVING_PATTERNS = ["*.safetensors", "*.json", "*.txt", "*.model", "*.tiktoken", "*.jinja", "*.py"]
 WEIGHT_INDEX = "model.safetensors.index.json"
@@ -27,20 +29,26 @@ class DownloadError(Exception):
 
 def _transient(error):
     import requests
+    import urllib3
 
     network = (
         ConnectionError,
         TimeoutError,
         socket.gaierror,
+        http.client.IncompleteRead,
         requests.exceptions.ConnectionError,
         requests.exceptions.Timeout,
+        requests.exceptions.ChunkedEncodingError,
+        requests.exceptions.ContentDecodingError,
+        urllib3.exceptions.ProtocolError,
+        urllib3.exceptions.IncompleteRead,
     )
     seen = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
         status = getattr(getattr(error, "response", None), "status_code", None)
         if status is not None:
-            return status == TOO_MANY_REQUESTS or status >= SERVER_ERROR
+            return status in (TOO_MANY_REQUESTS, REQUEST_TIMEOUT) or status >= SERVER_ERROR
         if isinstance(error, network):
             return True
         error = error.__cause__ or error.__context__

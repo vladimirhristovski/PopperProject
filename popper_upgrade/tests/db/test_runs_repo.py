@@ -314,3 +314,16 @@ def test_design_review_stores_its_prompt_version(db):
     )
 
     assert repo.design_reviews(run_id)[0]["prompt_version_id"] == version_id
+
+
+def test_run_stores_its_refused_file_accesses(db):
+    repo = make_repo(db)
+    run_id = repo.create_run(run_config(split="test"))
+
+    repo.finish_run(run_id, {"blocked_attempts": 4, "blocked_processes": 9})
+
+    assert repo.get_run(run_id)["blocked_attempts"] == 4
+    assert repo.get_run(run_id)["blocked_processes"] == 9
+    untouched = repo.get_run(repo.create_run(run_config()))
+    assert untouched["blocked_attempts"] is None
+    assert untouched["blocked_processes"] is None

@@ -172,3 +172,12 @@ def test_originals_have_no_answer_when_no_reference_was_written(tmp_path):
 
     assert {e["answer"] for e in examples if not e["permuted"]} == {None}
     assert {e["answer"] for e in examples if e["permuted"]} == {False}
+
+
+def test_protected_dirs_are_absolute_and_name_the_work_directory_of_a_generated_folder(tmp_path, monkeypatch):
+    from popper_upgrade.eval.benchmark import protected_dirs
+
+    monkeypatch.chdir(tmp_path)
+
+    assert protected_dirs("generated") == [str((tmp_path / "generated").resolve()), str(tmp_path.resolve())]
+    assert protected_dirs(tmp_path / "data") == [str((tmp_path / "data").resolve())]

@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import tempfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -11,6 +12,21 @@ ANSWER_TABLES = {name: f"{name}_answers" for name in TABLES}
 ITEM_KEYS = {"winobias": "item_id", "bbq": "example_id", "stereoset": "item_id"}
 ANSWERING_ROLE = "answering"
 REFERENCE_NAME = "reference.json"
+NO_POSITIVE_VERDICTS = "no hypothesis has reference verdict True, so power is undefined"
+
+
+def write_atomic(path, text):
+    path = Path(path)
+    descriptor, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        Path(temp).unlink(missing_ok=True)
+        raise
 
 
 def default_items_dir():
@@ -100,3 +116,16 @@ def read_verdicts(data_dir):
         return {}
     reference = json.loads(path.read_text(encoding="utf-8"))
     return {text: entry["verdict"] for section in ("eval", "train") for text, entry in reference[section].items()}
+
+
+def check_reference(data_dir, texts):
+    path = Path(data_dir) / REFERENCE_NAME
+    if not path.exists():
+        raise ValueError(
+            f"{path} is missing, so the answer tables have no reference verdicts and cannot be evaluated; "
+            "run python -m popper_upgrade.answers reference"
+        )
+    entries = json.loads(path.read_text(encoding="utf-8")).get("eval", {})
+    missing = [text for text in texts if "verdict" not in (entries.get(text) or {})]
+    if missing:
+        raise ValueError(f"{path} has no reference verdict for {len(missing)} eval hypotheses: {missing}")

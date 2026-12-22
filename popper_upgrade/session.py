@@ -43,6 +43,7 @@ class RunSpec:
     replicate: int | None = None
     datasets: list | None = None
     data_sha256: str | None = None
+    protected_paths: list = field(default_factory=list)
 
 
 def git_sha():
@@ -143,6 +144,13 @@ class RunSession:
         }
         return {key: value for key, value in config.items() if value is not None}
 
+    def _protected_paths(self):
+        paths = [self._trajectory_dir, *self._spec.protected_paths]
+        reader = getattr(self._sink, "protected_paths", None)
+        if reader is not None:
+            paths += reader()
+        return [Path(path).resolve() for path in paths]
+
     def _build_runner(self):
         spec = self._spec
         runner = PopperRunner(
@@ -152,6 +160,7 @@ class RunSession:
             reviewer_enabled=spec.reviewer_enabled,
             reviewer=self._reviewer,
             data_loader_factory=spec.data_loader_factory,
+            protected_paths=self._protected_paths(),
             **spec.popper_kwargs,
         )
         if spec.register_kwargs:
@@ -351,6 +360,8 @@ class RunSession:
                     "wall_time_s": time.monotonic() - started,
                     **self._tokens(),
                     **self._control_flags(),
+                    "blocked_attempts": runner.blocked_attempts,
+                    "blocked_processes": runner.blocked_processes,
                 },
             )
             if self._raise_on_error or not isinstance(failure, Exception):
@@ -363,6 +374,8 @@ class RunSession:
             "n_tests": len(traj.tracked_stat),
             "parsed_result": traj.parsed_result,
             "trajectory_path": self._write_trajectory(run_id, traj),
+            "blocked_attempts": runner.blocked_attempts,
+            "blocked_processes": runner.blocked_processes,
         }
         result.update(self._control_flags())
         if runner.review_gate is not None:

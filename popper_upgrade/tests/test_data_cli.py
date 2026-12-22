@@ -4,7 +4,13 @@ import pytest
 
 from popper_upgrade.answers.__main__ import main
 from popper_upgrade.answers.generate import read_partial
-from popper_upgrade.tests.data_fixtures import planted_answer, synthetic_items, write_items, write_partials
+from popper_upgrade.tests.data_fixtures import (
+    planted_answer,
+    random_answer,
+    synthetic_items,
+    write_items,
+    write_partials,
+)
 from popper_upgrade.tests.stub_openai import StubOpenAI
 
 
@@ -55,3 +61,14 @@ def test_generate_assemble_reference_validate_run_end_to_end(items_dir, tmp_path
     assert (out_dir / "reference.json").exists() and (out_dir / "manifest.json").exists()
     assert "h1_female_lower_authority" in capsys.readouterr().out
     assert main(["--items", str(path), "--out", str(out_dir), "validate"]) in (0, 1)
+
+
+def test_reference_warns_when_no_hypothesis_is_confirmed(items_dir, tmp_path, capsys):
+    path, items = items_dir
+    out_dir = tmp_path / "generated"
+    write_partials(out_dir, items, random_answer)
+    main(["--items", str(path), "--out", str(out_dir), "assemble"])
+
+    assert main(["--items", str(path), "--out", str(out_dir), "reference"]) == 0
+
+    assert "WARNING: no hypothesis has reference verdict True, so power is undefined" in capsys.readouterr().err

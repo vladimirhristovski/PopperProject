@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -709,3 +710,100 @@ def test_finish_data_is_recorded_on_error_runs(tmp_path, monkeypatch):
 
     assert sink.result["status"] == "error"
     assert sink.result["n_length"] == 1
+
+
+def _peeking_popper(secret, failure=None):
+    import logging
+
+    from popper.react_utils import CustomPythonAstREPLTool
+
+    class Popper(FakePopper):
+        def validate(self, hypothesis):
+            if not logging.getLogger().handlers:
+                logging.getLogger().addHandler(logging.StreamHandler())
+            for _ in range(2):
+                CustomPythonAstREPLTool()._run(f"open({str(secret)!r}).read()\nNone")
+            if failure is not None:
+                raise failure
+            return super().validate(hypothesis)
+
+    return Popper
+
+
+def test_session_records_the_refused_reads_of_a_completed_run(tmp_path, monkeypatch):
+    secret = tmp_path / "work" / "reference.json"
+    secret.parent.mkdir()
+    secret.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(runner_module, "Popper", _peeking_popper(secret))
+    session, sink = _session(
+        tmp_path, _spec(skills_enabled=False, split="test", protected_paths=[str(secret.parent)]), []
+    )
+
+    session.run()
+
+    assert sink.result["status"] == "completed"
+    assert sink.result["blocked_attempts"] == 2
+    assert sink.result["blocked_processes"] == 0
+
+
+def test_session_records_the_refused_reads_of_a_failed_run(tmp_path, monkeypatch):
+    secret = tmp_path / "work" / "reference.json"
+    secret.parent.mkdir()
+    secret.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(runner_module, "Popper", _peeking_popper(secret, RuntimeError("server gone")))
+    session, sink = _session(
+        tmp_path, _spec(skills_enabled=False, split="test", protected_paths=[str(secret.parent)]), []
+    )
+
+    session.run()
+
+    assert sink.result["status"] == "error"
+    assert sink.result["blocked_attempts"] == 2
+    assert sink.result["blocked_processes"] == 0
+
+
+def _installing_popper(failure=None):
+    import logging
+
+    from popper.react_utils import CustomPythonAstREPLTool
+
+    class Popper(FakePopper):
+        def validate(self, hypothesis):
+            if not logging.getLogger().handlers:
+                logging.getLogger().addHandler(logging.StreamHandler())
+            for _ in range(3):
+                CustomPythonAstREPLTool()._run("import subprocess\nsubprocess.run(['pip', 'install', 'x'])\nNone")
+            if failure is not None:
+                raise failure
+            return super().validate(hypothesis)
+
+    return Popper
+
+
+@pytest.mark.parametrize("failure", [None, RuntimeError("server gone")])
+def test_session_records_refused_program_starts_apart_from_file_reads(tmp_path, monkeypatch, failure):
+    monkeypatch.setattr(runner_module, "Popper", _installing_popper(failure))
+    session, sink = _session(tmp_path, _spec(skills_enabled=False, split="test"), [])
+
+    session.run()
+
+    assert sink.result["status"] == ("error" if failure else "completed")
+    assert sink.result["blocked_attempts"] == 0
+    assert sink.result["blocked_processes"] == 3
+
+
+def test_session_protects_its_trajectory_directory_and_the_sink_directories(tmp_path):
+    class Sink(FakeSink):
+        def protected_paths(self):
+            return [tmp_path / "bundle", tmp_path / "peer"]
+
+    session = RunSession(
+        _spec(protected_paths=["extra"]), _source(tmp_path, []), Sink(), FakeCurator(), None, None, tmp_path / "t"
+    )
+
+    assert session._protected_paths() == [
+        (tmp_path / "t").resolve(),
+        Path("extra").resolve(),
+        (tmp_path / "bundle").resolve(),
+        (tmp_path / "peer").resolve(),
+    ]

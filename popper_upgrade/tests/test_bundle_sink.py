@@ -122,3 +122,16 @@ def test_curation_decisions_come_back_oldest_first_across_peers(tmp_path):
 
     assert [row["reason"] for row in rows] == ["early", "late"]
     assert first.curation_decisions("e1", "H") == [rows[0]]
+
+
+def test_bundle_sink_keeps_the_refused_file_accesses_and_names_the_directories_to_protect(tmp_path):
+    embedder = FakeEmbedder()
+    snapshot = SnapshotSkillSource(write_snapshot(tmp_path / "snap.json", [], embedder), embedder)
+    sink = BundleSink(tmp_path / "part", snapshot, git_sha="abc", peers=[tmp_path / "bundle"])
+    run_id = sink.create_run({"hypothesis": "H", "arm": "baseline"})
+
+    sink.finish_run(run_id, {"res": True, "blocked_attempts": 5, "blocked_processes": 7})
+
+    assert _lines(tmp_path / "part" / "runs.jsonl")[-1]["blocked_attempts"] == 5
+    assert _lines(tmp_path / "part" / "runs.jsonl")[-1]["blocked_processes"] == 7
+    assert sink.protected_paths() == [tmp_path / "part", tmp_path / "bundle"]

@@ -6,7 +6,7 @@ RUN_COLUMNS = set(
     max_num_of_tests max_retry time_limit domain datasets permuted permute_seed library_snapshot_id popper_version
     git_sha pins_hash res res_stat n_tests parsed_result reviewer_rejections reviewer_overrides tokens_in tokens_out
     wall_time_s trajectory_path error answer task replicate control_degenerate cost_usd split reviewer_errors
-    reviewer_unreviewed finish_reasons n_length data_sha256 curator_errors""".split()
+    reviewer_unreviewed finish_reasons n_length data_sha256 curator_errors blocked_attempts blocked_processes""".split()
 )
 EXPERIMENT_COLUMNS = set("id name spec status created_at".split())
 RUN_SKILL_COLUMNS = set("run_id skill_id role round similarity".split())

@@ -822,3 +822,117 @@ def test_merge_part_with_a_full_disk_leaves_the_bundle_byte_identical(tmp_path, 
     assert calls
     assert _tree_hashes(bundle) == before
     assert not [path for path in bundle.iterdir() if path.name.startswith(".")]
+
+
+def test_a_worker_that_found_the_server_gone_leaves_an_outage_row_not_an_attempt(tmp_path):
+    rig = Rig(tmp_path, outcome=None, code=4, log_text="error: the upstream server is not responding")
+
+    rig.run(rig.build(), [KEY])
+
+    (row,) = store.final_runs(rig.bundle)
+    assert row["status"] == "error" and row["error"].startswith(store.OUTAGE_MESSAGE)
+    assert "not responding" in row["error"]
+
+
+def test_running_rows_of_a_worker_that_exited_4_end_as_outage_rows(tmp_path):
+    rig = Rig(tmp_path, outcome="running", code=4)
+
+    rig.run(rig.build(), [KEY])
+
+    assert store.merged_runs(rig.bundle)["run-1"]["error"] == store.OUTAGE_MESSAGE
+
+
+def test_a_failing_worker_is_an_outage_only_when_the_server_no_longer_answers(tmp_path):
+    answering = Rig(tmp_path / "up", outcome="running", code=1)
+    answering.build()([KEY], lambda key: True, None, lambda: True)
+    gone = Rig(tmp_path / "down", outcome="running", code=1)
+    gone.build()([KEY], lambda key: True, None, lambda: False)
+
+    assert store.merged_runs(answering.bundle)["run-1"]["error"] == "the worker exited with code 1"
+    assert store.merged_runs(gone.bundle)["run-1"]["error"] == store.OUTAGE_MESSAGE
+
+
+def test_the_parts_directory_stays_put_when_the_working_directory_changes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    rig = Rig(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    run = parallel.build_parallel(
+        {"dir": "jobs/demo", "spec": "spec.json", "name": "demo"},
+        Path("bundle"),
+        Path("."),
+        1,
+        rig.hf,
+        Path("lib/frozen.json"),
+        MODEL,
+        8003,
+        dispatcher_options=rig.options,
+    )
+    monkeypatch.chdir(elsewhere)
+
+    run([KEY], lambda key: True, None, lambda: True)
+
+    assert (tmp_path / "bundle" / "parts" / f"{part_id(KEY)}.tar.gz").is_file()
+    assert not (elsewhere / "bundle").exists()
+    pairs = dict(zip(rig.commands[0][3::2], rig.commands[0][4::2], strict=True))
+    assert pairs["--library"] == str(tmp_path / "lib" / "frozen.json")
+
+
+def _recording_errors(rig, text, status="error"):
+    original = rig.popen
+
+    def popen(command, **kwargs):
+        child = original(command, **kwargs)
+        part_dir = Path(command[command.index("--part-dir") + 1])
+        rows = store.read_lines(part_dir / "runs.jsonl")
+        store.write_lines(part_dir / "runs.jsonl", [{**row, "status": status, "error": text} for row in rows])
+        return child
+
+    rig.options["popen"] = popen
+
+
+def _run_with_probe(rig, up):
+    rig.build()([KEY], lambda key: True, None, lambda: up)
+
+
+FLIGHT_ERROR = "InternalServerError('Error code: 502')"
+
+
+def test_an_error_the_worker_recorded_while_the_server_is_gone_is_an_outage_with_its_text_kept(tmp_path):
+    rig = Rig(tmp_path, outcome="running", code=0)
+    _recording_errors(rig, FLIGHT_ERROR)
+
+    _run_with_probe(rig, up=False)
+
+    row = store.merged_runs(rig.bundle)["run-1"]
+    assert row["error"] == f"{store.OUTAGE_MESSAGE}: {FLIGHT_ERROR}"
+    assert not store.counts_as_attempt(row)
+
+
+def test_an_error_while_the_server_still_answers_stays_an_attempt(tmp_path):
+    rig = Rig(tmp_path, outcome="running", code=0)
+    _recording_errors(rig, FLIGHT_ERROR)
+
+    _run_with_probe(rig, up=True)
+
+    row = store.merged_runs(rig.bundle)["run-1"]
+    assert row["error"] == FLIGHT_ERROR and store.counts_as_attempt(row)
+
+
+def test_a_completed_run_is_never_touched_when_the_server_is_gone(tmp_path):
+    rig = Rig(tmp_path, outcome="completed", code=0)
+
+    _run_with_probe(rig, up=False)
+
+    assert store.merged_runs(rig.bundle)["run-1"]["status"] == "completed"
+    assert len(rig.enqueued) == 1
+
+
+def test_a_run_that_hit_its_own_time_cap_still_counts_when_the_server_is_gone(tmp_path, monkeypatch):
+    monkeypatch.setenv(parallel.RUN_TIMEOUT_ENV, "0.001")
+    rig = Rig(tmp_path, outcome="running", duration=10**9, workers=1)
+
+    rig.build()([KEY], lambda key: True, None, lambda: False)
+
+    row = store.merged_runs(rig.bundle)["run-1"]
+    assert row["error"] == parallel.TIMEOUT_MESSAGE and store.counts_as_attempt(row)

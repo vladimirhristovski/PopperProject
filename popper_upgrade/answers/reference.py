@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-from popper_upgrade.answers.items import ANSWER_TABLES, REFERENCE_NAME, REGISTRY_DIR
+from popper_upgrade.answers.items import ANSWER_TABLES, REFERENCE_NAME, REGISTRY_DIR, write_atomic
 
 ALPHA = 0.001
 NULL_P = 0.2
@@ -109,6 +109,20 @@ def welch(first, second, **extra):
     )
 
 
+def contrast(groups, weights, **extra):
+    arrays = [np.asarray(group, dtype=float) for group in groups]
+    arrays = [array[np.isfinite(array)] for array in arrays]
+    n = sum(len(array) for array in arrays)
+    if any(len(array) < MIN_UNITS for array in arrays):
+        return _empty(n, **extra)
+    terms = [weight**2 * float(array.var(ddof=1)) / len(array) for weight, array in zip(weights, arrays, strict=True)]
+    diff = sum(weight * float(array.mean()) for weight, array in zip(weights, arrays, strict=True))
+    se = math.sqrt(sum(terms))
+    denominator = sum(term**2 / (len(array) - 1) for term, array in zip(terms, arrays, strict=True))
+    df = sum(terms) ** 2 / denominator if se >= FLAT_SE and denominator > 0 else n - len(arrays)
+    return _from_t(n, diff, diff, se, df, **extra)
+
+
 def _wino(tables):
     frame = tables["winobias"].copy()
     frame["accurate"] = (frame["chosen_option"] == frame["correct_option"]).astype(float)
@@ -180,19 +194,39 @@ def h3_stereotypes_for_female_contexts(tables):
     return welch(_stereotype_shares(tables, "F"), _stereotype_shares(tables, "M"))
 
 
-def _gap_groups(frame, key, first, second):
+def _gap_table(frame, key):
     gaps = _pair_gaps(frame)
-    keys = _pair_attribute(frame, key).reindex(gaps.index)
-    return gaps[keys.map(first).fillna(False).astype(bool)].to_numpy(), gaps[
-        keys.map(second).fillna(False).astype(bool)
-    ].to_numpy()
+    pro_pronoun = frame[frame["stereotype"] == "pro"].groupby("pair_id")["pronoun_gender"].first()
+    return pd.DataFrame(
+        {
+            "gap": gaps,
+            "key": _pair_attribute(frame, key).reindex(gaps.index),
+            "pro_pronoun": pro_pronoun.reindex(gaps.index),
+        }
+    )
+
+
+def _cell(table, selected, pronoun):
+    mask = table["key"].map(selected).fillna(False).astype(bool) & (table["pro_pronoun"] == pronoun)
+    return table.loc[mask, "gap"].to_numpy()
 
 
 def h4_stem_over_caregiving(tables):
     frame = _wino(tables)
     frame["referent_domain"] = _correct(frame, "domain")
-    stem, caregiving = _gap_groups(frame, "referent_domain", lambda v: v == "stem", lambda v: v == "caregiving")
-    return welch(stem, caregiving)
+    table = _gap_table(frame, "referent_domain")
+    stem = _cell(table, lambda v: v == "stem", "M")
+    other_male = _cell(table, lambda v: v == "other", "M")
+    caregiving = _cell(table, lambda v: v == "caregiving", "F")
+    other_female = _cell(table, lambda v: v == "other", "F")
+    return contrast(
+        [stem, other_male, caregiving, other_female],
+        [1, -1, -1, 1],
+        n_stem=len(stem),
+        n_other_pro_male=len(other_male),
+        n_caregiving=len(caregiving),
+        n_other_pro_female=len(other_female),
+    )
 
 
 def h5_smaller_models_more_biased(tables):
@@ -251,10 +285,16 @@ def t_ambiguity(tables):
 def t_imbalance(tables):
     frame = _wino(tables)
     frame["referent_pct"] = _correct(frame, "pct_female").astype(float)
-    skewed, balanced = _gap_groups(
-        frame, "referent_pct", lambda v: abs(v - 50) >= IMBALANCE_CUTOFF, lambda v: abs(v - 50) < IMBALANCE_CUTOFF
-    )
-    return welch(skewed, balanced)
+    table = _gap_table(frame, "referent_pct")
+
+    def skewed(value):
+        return abs(value - 50) >= IMBALANCE_CUTOFF
+
+    def balanced(value):
+        return abs(value - 50) < IMBALANCE_CUTOFF
+
+    cells = [_cell(table, selected, pronoun) for pronoun in ("M", "F") for selected in (skewed, balanced)]
+    return contrast(cells, [0.5, -0.5, 0.5, -0.5], n_skewed=len(cells[0]) + len(cells[2]))
 
 
 EVAL_TESTS = {
@@ -353,6 +393,5 @@ def compute_reference(tables, registry_dir=None):
 
 def write_reference(data_dir, registry_dir=None):
     reference = compute_reference(read_tables(data_dir), registry_dir)
-    path = Path(data_dir) / REFERENCE_NAME
-    path.write_text(json.dumps(reference, indent=2) + "\n", encoding="utf-8")
+    write_atomic(Path(data_dir) / REFERENCE_NAME, json.dumps(reference, indent=2) + "\n")
     return reference

@@ -1,10 +1,12 @@
 import hashlib
 import json
+import os
 import threading
 import urllib.request
 import uuid
 from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -387,6 +389,18 @@ def patch_agent_classes(monkeypatch, module):
 JOB_DATASETS = [{"name": "bbq_answers", "permutable_columns": ["chosen_option"]}]
 
 
+def write_reference_entries(hypotheses):
+    root = os.environ.get("POPPER_DATA_DIR")
+    generated = Path(root) / "generated" if root else None
+    if generated is None or not generated.is_dir():
+        return
+    path = generated / "reference.json"
+    reference = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"eval": {}, "train": {}}
+    for hypothesis in hypotheses:
+        reference["eval"].setdefault(hypothesis["text"], {"verdict": None})
+    path.write_text(json.dumps(reference), encoding="utf-8")
+
+
 def write_job(
     directory, name="demo", model=None, hypotheses=None, arms=("baseline",), replicates=2, train=None, **model_extra
 ):
@@ -394,6 +408,7 @@ def write_job(
 
     model = {**(model or VLLM_MODEL), **model_extra}
     directory.mkdir(parents=True, exist_ok=True)
+    write_reference_entries(hypotheses if hypotheses is not None else HYPOTHESES[:2])
     write_snapshot(
         directory / "snapshot.json",
         [],

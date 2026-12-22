@@ -101,8 +101,16 @@ def _execute(args):
     return 0
 
 
+def absolute(args):
+    for name in ("spec", "library", "part_dir", "log", "data_dir"):
+        value = getattr(args, name)
+        if value is not None:
+            setattr(args, name, str(Path(value).resolve()))
+    return args
+
+
 def main(argv=None):
-    args = parse_args(argv)
+    args = absolute(parse_args(argv))
     log = Path(args.log)
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a", encoding="utf-8", buffering=1) as handle, contextlib.redirect_stdout(handle):

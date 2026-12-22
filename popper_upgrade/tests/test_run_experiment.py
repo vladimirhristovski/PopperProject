@@ -85,7 +85,16 @@ def _write_spec(tmp_path, **changes):
     return path
 
 
+def _reference(directory, entries=None):
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "reference.json"
+    if entries is not None or not path.exists():
+        entries = entries or {hypothesis["text"]: {"verdict": None} for hypothesis in HYPOTHESES}
+        path.write_text(json.dumps({"eval": entries, "train": {}}), encoding="utf-8")
+
+
 def _snapshot(tmp_path, skills=()):
+    _reference(tmp_path)
     embedder = FakeEmbedder()
     path = write_snapshot(
         tmp_path / "snap.json",
@@ -99,6 +108,8 @@ def _snapshot(tmp_path, skills=()):
 
 
 def _run(tmp_path, source, sink, **kwargs):
+    if kwargs.pop("reference", True):
+        _reference(tmp_path)
     spec = kwargs.pop("spec", None) or _write_spec(tmp_path)
     return run_experiment(
         spec, "llama3.1:8b", source, sink, "laptop", data_dir=tmp_path, trajectory_dir=tmp_path / "traj", **kwargs
@@ -1500,6 +1511,7 @@ def test_evaluation_agents_use_guided_decoding_exactly_on_vllm(tmp_path, monkeyp
 
     monkeypatch.setattr(module, "build_agents", agents)
     monkeypatch.setattr(module, "server_responding", lambda port: True)
+    _reference(tmp_path)
     embedder = FakeEmbedder()
     path = write_snapshot(
         tmp_path / "snap.json",
@@ -1585,3 +1597,65 @@ def test_a_resume_builds_identical_examples_from_the_generated_reference(tmp_pat
     assert ("gender hypothesis one", False, True, "sha-one") in first
     assert ("gender hypothesis two", False, False, "sha-one") in first
     assert {answer for _, permuted, answer, _ in first if permuted} == {False}
+
+
+def test_evaluation_refuses_to_start_when_the_answer_tables_have_no_reference_file(tmp_path, sessions, serving):
+    source = _snapshot(tmp_path)
+    (tmp_path / "reference.json").unlink()
+
+    with pytest.raises(ValueError, match="reference.json is missing"):
+        _run(tmp_path, source, FakeSink(), reference=False)
+
+    assert sessions == []
+    assert serving == []
+
+
+def test_evaluation_refuses_to_start_when_an_eval_hypothesis_has_no_reference_entry(tmp_path, sessions, serving):
+    source = _snapshot(tmp_path)
+    _reference(tmp_path, {"gender hypothesis one": {"verdict": True}})
+
+    with pytest.raises(ValueError, match="no reference verdict for 1 eval hypotheses.*gender hypothesis two"):
+        _run(tmp_path, source, FakeSink())
+
+    assert sessions == []
+
+
+def test_an_entry_without_a_verdict_key_is_refused_but_a_null_verdict_is_accepted(tmp_path, sessions, serving):
+    source = _snapshot(tmp_path)
+    _reference(tmp_path, {"gender hypothesis one": {"verdict": None}, "gender hypothesis two": {"test": "h2"}})
+
+    with pytest.raises(ValueError, match="gender hypothesis two"):
+        _run(tmp_path, source, FakeSink())
+
+    _reference(tmp_path, {"gender hypothesis one": {"verdict": None}, "gender hypothesis two": {"verdict": False}})
+    _run(tmp_path, source, FakeSink())
+    assert sessions
+
+
+def test_building_examples_without_answer_tables_needs_no_reference_file(tmp_path):
+    embedder = FakeEmbedder()
+    path = write_snapshot(
+        tmp_path / "snap.json",
+        [],
+        embedder,
+        models=[OLLAMA_MODEL],
+        hypothesis_sets={"gender_v1": HYPOTHESES},
+        datasets=[{"name": "other_table", "permutable_columns": ["x"]}],
+    )
+
+    examples = module.build_examples(
+        load_spec(_write_spec(tmp_path)), SnapshotSkillSource(path, embedder), tmp_path, require_reference=True
+    )
+
+    assert {example["answer"] for example in examples} == {False, None}
+
+
+def test_building_a_job_without_the_generated_data_keeps_working(tmp_path):
+    source = _snapshot(tmp_path)
+    (tmp_path / "reference.json").unlink()
+
+    examples = module.build_examples(load_spec(_write_spec(tmp_path)), source, tmp_path)
+
+    assert len(examples) == 4
+    with pytest.raises(ValueError, match="reference.json is missing"):
+        module.build_examples(load_spec(_write_spec(tmp_path)), source, tmp_path, require_reference=True)

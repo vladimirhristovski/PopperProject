@@ -1,6 +1,7 @@
 from popper import Popper
 
 from popper_upgrade import config
+from popper_upgrade.blinding import blinded, count_blocked
 from popper_upgrade.llm import ensure_local_llm_api_key
 from popper_upgrade.reviewer.gate import ReviewGate
 from popper_upgrade.skills.proposal_agent import SkillAugmentedProposalAgent
@@ -17,7 +18,8 @@ class PopperRunner:
         reviewer=None,
         max_review_attempts=3,
         data_loader_factory=None,
-        **popper_kwargs
+        protected_paths=(),
+        **popper_kwargs,
     ):
         ensure_local_llm_api_key(popper_kwargs.get("server_port"), popper_kwargs.get("api_key", "EMPTY"))
         self._popper_kwargs = popper_kwargs
@@ -33,6 +35,9 @@ class PopperRunner:
         self._reviewer = reviewer
         self._max_review_attempts = max_review_attempts
         self._data_loader_factory = data_loader_factory
+        self._protected_paths = list(protected_paths)
+        self.blocked_attempts = 0
+        self.blocked_processes = 0
 
     @property
     def agent(self):
@@ -79,5 +84,16 @@ class PopperRunner:
 
     def validate(self, hypothesis) -> Trajectory:
         self.prepare()
-        result = self._popper.validate(hypothesis)
-        return Trajectory.from_popper(self._popper, result)
+        self.blocked_attempts = 0
+        self.blocked_processes = 0
+        with blinded(self._protected_paths) as window:
+            try:
+                result = self._popper.validate(hypothesis)
+            finally:
+                self.blocked_attempts = window.blocked
+                self.blocked_processes = window.blocked_processes
+        trajectory = Trajectory.from_popper(self._popper, result)
+        logged_files, logged_processes = count_blocked(trajectory.log)
+        self.blocked_attempts = max(window.blocked, logged_files)
+        self.blocked_processes = max(window.blocked_processes, logged_processes)
+        return trajectory

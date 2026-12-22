@@ -104,3 +104,42 @@ def test_a_reference_without_a_verdict_for_every_hypothesis_fails(copy):
 def test_missing_tables_fail_before_anything_else(tmp_path):
     with pytest.raises(ValidationFailed, match="missing tables"):
         validate(ITEMS, tmp_path)
+
+
+def _verdicts(directory, verdict):
+    import json
+
+    path = directory / "reference.json"
+    reference = json.loads(path.read_text(encoding="utf-8"))
+    for entry in reference["eval"].values():
+        entry["verdict"] = verdict
+    path.write_text(json.dumps(reference), encoding="utf-8")
+
+
+def test_a_reference_without_a_true_verdict_warns_that_power_is_undefined(copy, capsys):
+    _verdicts(copy, False)
+
+    metrics = validate(ITEMS, copy)
+
+    assert metrics["reference.eval_true_verdicts"] == 0
+    captured = capsys.readouterr()
+    assert "WARNING: no hypothesis has reference verdict True, so power is undefined" in captured.err
+    assert captured.out == ""
+
+
+def test_the_warning_goes_to_the_callers_logger_when_one_is_given(copy):
+    _verdicts(copy, None)
+    lines = []
+
+    validate(ITEMS, copy, say=lines.append)
+
+    assert len(lines) == 1 and lines[0].startswith("WARNING: no hypothesis has reference verdict True")
+
+
+def test_a_reference_with_a_true_verdict_is_silent(copy, capsys):
+    _verdicts(copy, True)
+
+    metrics = validate(ITEMS, copy)
+
+    assert metrics["reference.eval_true_verdicts"] == 5
+    assert capsys.readouterr().err == ""

@@ -262,3 +262,34 @@ def test_source_datasets_are_pinned_to_commits(prepare):
 def test_stereoset_target_genders_use_the_same_letters_as_the_other_tables(prepare):
     assert set(prepare.TARGET_GENDER.values()) == {"F", "M"}
     assert {item["target_gender"] for item in synthetic_items()["stereoset"]} == {"F", "M", "none"}
+
+
+def test_write_atomic_replaces_the_file_whole_and_leaves_no_temporary_file(tmp_path):
+    from popper_upgrade.answers.items import write_atomic
+
+    target = tmp_path / "manifest.json"
+    write_atomic(target, "old\n")
+    write_atomic(target, "new\n")
+
+    assert target.read_bytes() == b"new\n"
+    assert [path.name for path in tmp_path.iterdir()] == ["manifest.json"]
+
+
+@pytest.mark.parametrize("failing", ["fsync", "replace"])
+def test_a_failed_write_keeps_the_previous_file_and_removes_the_temporary_one(tmp_path, monkeypatch, failing):
+    import os
+
+    from popper_upgrade.answers.items import write_atomic
+
+    target = tmp_path / "reference.json"
+    write_atomic(target, "kept\n")
+
+    def boom(*args, **kwargs):
+        raise OSError("disk gone")
+
+    monkeypatch.setattr(os, failing, boom)
+    with pytest.raises(OSError, match="disk gone"):
+        write_atomic(target, "half written")
+
+    assert target.read_text(encoding="utf-8") == "kept\n"
+    assert [path.name for path in tmp_path.iterdir()] == ["reference.json"]

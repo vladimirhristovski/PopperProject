@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,8 +28,8 @@ from cluster.resources import DEFAULT_WORKERS, plan_workers, render_sbatch
 from cluster.selftest import SelfTestFailed, parallel_probe
 from popper_upgrade.answers.generate import GenerationError
 from popper_upgrade.answers.items import load_items
-from popper_upgrade.answers.manifest import recorded_data_sha256
 from popper_upgrade.eval.report import report_from_bundle, write_report
+from popper_upgrade.eval.run_experiment import EXIT_SERVER_EXITED
 from popper_upgrade.models import ServingError
 from popper_upgrade.serving import logs
 from popper_upgrade.serving.gpu import GpuBusy
@@ -49,7 +50,7 @@ FAILURE_REPORT = "failure.json"
 LEARN_ARCHIVE = "learn.tar.gz"
 DONE_MARKER = "done.marker"
 FAILED_MARKER = "failed.marker"
-BUNDLE_DIR = "bundle"
+BUNDLE_DIR = store.BUNDLE_DIR
 WORKER_LOG_TAIL_BYTES = 20 * 1024
 WORKER_LOGS_DIR = Path("logs") / "workers"
 SMOKE_TEST_EXAMPLES = 1
@@ -72,6 +73,9 @@ FLUSH_FAILED_LINE = (
 )
 RETRY_LINE = "The GPU has too little free memory right now; the next submission will retry."
 DOWNLOAD_RETRY_LINE = "The model could not be downloaded right now; the next submission will retry."
+SERVER_RETRY_LINE = "The model server stopped or could not start; the next submission will retry."
+SERVER_LOST_REASON = "the model server stopped before the runs of this submission could finish"
+JUDGE_RETRY_LINE = "The model could not answer the judge checks right now; the next submission will retry."
 RETRY_LINES = {"memory": RETRY_LINE, "download": DOWNLOAD_RETRY_LINE}
 NO_TOKEN_WARNING = (
     "WARNING: no Hugging Face upload token was found (set HF_UPLOAD_TOKEN or put hf_upload_token.txt in the work "
@@ -546,6 +550,7 @@ def _canary_hook(job, workdir, bundle):
 
     def run(counter, model):
         judge_canary.check_judges(workdir, model, getattr(counter, "port", None), _fake_backend(), say=print)
+        _clear_retries(workdir, "judge")
 
     return run
 
@@ -567,16 +572,40 @@ def _phase0_retryable(error):
     return isinstance(error, (phase0.RetryableDownload, GpuBusy))
 
 
-def _phase0_failure(workdir, error, before):
-    print(f"ERROR: data generation stopped: {error}")
+def _phase0_failure(workdir, error, before, unexpected=False):
+    detail = f"{type(error).__name__}: {error}" if unexpected else str(error)
+    print(f"ERROR: data generation stopped: {detail}")
+    if unexpected:
+        traceback.print_exception(error, file=sys.stderr)
     if _partial_count(phase0.generated_dir(workdir)) > before:
         _clear_retries(workdir, "phase0")
         return 1
-    reason = f"data generation made no progress: {error}"
-    if _phase0_retryable(error):
+    reason = f"data generation made no progress: {detail}"
+    if unexpected or _phase0_retryable(error):
         return _retry_or_fail(workdir, "phase0", reason)
     _mark_failed(workdir, reason)
     return 1
+
+
+def _rejection_note(workdir):
+    if not phase0.generated_dir(workdir).exists():
+        return None, ""
+    target = phase0.rejected_path(workdir)
+    note = (
+        f"The rejected data was moved to {target} and is kept for diagnosis; delete {FAILED_MARKER} and submit "
+        "again to regenerate it."
+    )
+    return target, note
+
+
+def _set_aside(workdir, target):
+    try:
+        phase0.set_aside(workdir, target)
+    except OSError as error:
+        print(
+            f"WARNING: could not move the rejected data to {target} ({error}); move {phase0.generated_dir(workdir)} "
+            "aside by hand before submitting again."
+        )
 
 
 def _prepare_data(job, workdir, hf, budget, sif):
@@ -590,6 +619,7 @@ def _prepare_data(job, workdir, hf, budget, sif):
     served = preflight_module.model_row(job)["served_model_id"]
     before = _partial_count(phase0.generated_dir(workdir))
     stop = None
+    rejected = None
     with _signals() as guard:
         guard.active = True
         try:
@@ -601,11 +631,15 @@ def _prepare_data(job, workdir, hf, budget, sif):
             print(f"Stopped: {e}.")
             return 0
         except phase0.Phase0Failed as e:
-            print("\n".join([f"ERROR: {e}", "The generated data was not accepted, so nothing was run."]))
-            _mark_failed(workdir, str(e))
+            rejected, note = _rejection_note(workdir)
+            lines = [f"ERROR: {e}", "The generated data was not accepted, so nothing was run.", note]
+            print("\n".join(line for line in lines if line))
+            _mark_failed(workdir, f"{e}; {note}" if note else str(e))
             stop = (1, {"data": True, "failure": {"reason": str(e), "failures": e.failures, "metrics": e.metrics}})
         except (ServingError, GenerationError, OSError, GpuBusy) as e:
             stop = (_phase0_failure(workdir, e, before), {"failure": {"reason": str(e)}})
+        except Exception as e:
+            stop = (_phase0_failure(workdir, e, before, True), {"failure": {"reason": f"{type(e).__name__}: {e}"}})
         finally:
             guard.active = False
     if stop is None:
@@ -613,6 +647,8 @@ def _prepare_data(job, workdir, hf, budget, sif):
         return None
     code, options = stop
     _stop_diagnostics(job, workdir, sif, code, budget, hf, **options)
+    if rejected is not None:
+        _set_aside(workdir, rejected)
     return code
 
 
@@ -651,19 +687,35 @@ def _completed(bundle):
     return sum(1 for row in store.final_runs(bundle) if row.get("status") == "completed")
 
 
-def _record_outcome(workdir, bundle, before, attempted, stopped=False, interrupted=False):
+def _standing(bundle):
+    return _completed(bundle) + store.attempt_count(bundle)
+
+
+def _server_loss(bundle, outages_before, code, reason):
+    if reason:
+        return reason
+    if code == EXIT_SERVER_EXITED or store.outage_count(bundle) > outages_before:
+        return SERVER_LOST_REASON
+    return None
+
+
+def _record_outcome(workdir, bundle, before, attempted, stopped=False, interrupted=False, server=None):
     if stopped:
         return
-    if _completed(bundle) > before:
+    if _standing(bundle) > before:
         (Path(workdir) / FAILED_MARKER).unlink(missing_ok=True)
         _clear_retries(workdir)
+    elif attempted and not interrupted and server:
+        _retry_or_fail(workdir, "server", f"the submission completed no new run because of the model server: {server}")
+        if not (Path(workdir) / FAILED_MARKER).exists():
+            print(SERVER_RETRY_LINE)
     elif attempted and not interrupted:
         _mark_failed(workdir, "the submission completed no new run")
 
 
-def _archive_outcome(workdir, bundle, before, code, stopped=False):
-    _record_outcome(workdir, bundle, before, True, stopped, code in INTERRUPT_CODES)
-    return code if _completed(bundle) > before else code or 1
+def _archive_outcome(workdir, bundle, before, code, stopped=False, server=None):
+    _record_outcome(workdir, bundle, before, True, stopped, code in INTERRUPT_CODES, server)
+    return code if _standing(bundle) > before else code or 1
 
 
 def _archive_failed(error, bundle):
@@ -734,7 +786,7 @@ def _stale_data(job, workdir, bundle):
     if _data_dir(job, workdir) is None:
         return None
     experiments = store.read_lines(Path(bundle) / store.EXPERIMENTS)
-    current = recorded_data_sha256(phase0.generated_dir(workdir))
+    current = phase0.recorded_sha(phase0.generated_dir(workdir))
     stale = [row for row in experiments if not _experiment_sha(row) or _experiment_sha(row) != current]
     if not stale:
         return None
@@ -766,12 +818,20 @@ def _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, 
     phase0_code = _data_stage(job, workdir, bundle, budget, sif, hf)
     if phase0_code is not None:
         return phase0_code
-    before = _completed(bundle)
+    before = _standing(bundle)
+    outages_before = store.outage_count(bundle)
+    server_reasons = []
     upstream = {}
 
     def on_stop(reason):
         stops.append(reason)
         _mark_failed(workdir, reason)
+
+    def on_retry(reason):
+        stops.append(reason)
+        _retry_or_fail(workdir, "judge", reason)
+        if not (workdir / FAILED_MARKER).exists():
+            print(JUDGE_RETRY_LINE)
 
     def before_stop(code):
         try:
@@ -804,9 +864,12 @@ def _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, 
         learning_stops=not _fake_backend(),
         data_dir=_data_dir(job, workdir),
         on_stop=on_stop,
+        on_retry=on_retry,
+        on_server=server_reasons.append,
     )
+    server = _server_loss(bundle, outages_before, code, server_reasons[-1] if server_reasons else None)
     if shipped.get("failed"):
-        return _archive_outcome(workdir, bundle, before, code, bool(stops))
+        return _archive_outcome(workdir, bundle, before, code, bool(stops), server)
     if "packed" in shipped:
         packed = shipped["packed"]
     else:
@@ -814,11 +877,11 @@ def _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, 
             packed = pack_archive(bundle, workdir, job, sif, code, budget) if bundle.exists() else None
         except ArchiveError as error:
             _archive_failed(error, bundle)
-            return _archive_outcome(workdir, bundle, before, code, bool(stops))
+            return _archive_outcome(workdir, bundle, before, code, bool(stops), server)
         if packed is not None:
             _ship(hf, packed)
     attempted = not budget.exhausted if packed is None else bool(packed.runs) and not packed.complete
-    _record_outcome(workdir, bundle, before, attempted, bool(stops), code in INTERRUPT_CODES)
+    _record_outcome(workdir, bundle, before, attempted, bool(stops), code in INTERRUPT_CODES, server)
     if packed is None:
         return _nothing_packed(job, workdir, bundle, budget, sif, code, hf)
     print("\n".join(finish_message(packed, code, budget, hf)))
@@ -841,6 +904,7 @@ def run_job(
 ):
     clock = clock or time.monotonic
     started = clock()
+    workdir = Path(workdir).resolve()
     try:
         job = _pick_job(name)
         hours = resolve_max_hours(max_hours)
@@ -848,7 +912,6 @@ def run_job(
         print(e)
         return 2
     _apply_git_sha(job)
-    workdir = Path(workdir).resolve()
     workdir.mkdir(parents=True, exist_ok=True)
     bundle = workdir / BUNDLE_DIR
     apply_hf_home(job, workdir, log=_log)

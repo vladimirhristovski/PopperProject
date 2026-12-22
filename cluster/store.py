@@ -13,7 +13,10 @@ PLAN = "plan.json"
 LEARN = "learn"
 EVALUATE = "evaluate"
 STALE_MESSAGE = "the job stopped before this run finished"
+OUTAGE_MESSAGE = "the model server stopped before this run finished"
+UNCOUNTED_ERRORS = (STALE_MESSAGE, OUTAGE_MESSAGE)
 MAX_ATTEMPTS = 3
+BUNDLE_DIR = "bundle"
 
 
 def now():
@@ -87,7 +90,11 @@ def final_runs(bundle):
     return list(best.values())
 
 
-def exhausted_keys(bundle, limit=MAX_ATTEMPTS):
+def counts_as_attempt(row):
+    return row.get("status") == "error" and not str(row.get("error") or "").startswith(UNCOUNTED_ERRORS)
+
+
+def _attempts(bundle):
     attempts = Counter()
     completed = set()
     phases = experiment_phases(bundle)
@@ -97,8 +104,26 @@ def exhausted_keys(bundle, limit=MAX_ATTEMPTS):
         key = run_key(row)
         if row.get("status") == "completed":
             completed.add(key)
-        elif row.get("status") == "error" and row.get("error") != STALE_MESSAGE:
+        elif counts_as_attempt(row):
             attempts[key] += 1
+    return attempts, completed
+
+
+def outage_count(bundle):
+    return sum(
+        1
+        for row in merged_runs(bundle).values()
+        if row.get("status") == "error" and str(row.get("error") or "").startswith(OUTAGE_MESSAGE)
+    )
+
+
+def attempt_count(bundle):
+    attempts, _ = _attempts(bundle)
+    return sum(attempts.values())
+
+
+def exhausted_keys(bundle, limit=MAX_ATTEMPTS):
+    attempts, completed = _attempts(bundle)
     return {key for key, count in attempts.items() if count >= limit and key not in completed}
 
 

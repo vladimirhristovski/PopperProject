@@ -170,3 +170,85 @@ def test_markdown_and_csv_carry_the_sensitivity_and_error_columns(tmp_path):
     assert table[0]["zero_tests_power_k"] == "1"
     assert table[0]["reviewer_unreviewed_fraction"] == "0.25"
     assert table[0]["curator_errors_n"] == "3"
+
+
+def _blinding_bundle(tmp_path, answers):
+    experiments = [{"id": EVAL_ID, "name": "x", "status": "open", "spec": {"planned_runs": {"baseline": 4}}}]
+    runs = [
+        {**_run(1, "completed", replicate=0, hypothesis="h1"), "answer": answers[0], "blocked_attempts": 3},
+        {
+            **_run(2, "completed", replicate=0, hypothesis="h2"),
+            "answer": answers[1],
+            "blocked_attempts": 0,
+            "blocked_processes": 4,
+        },
+        {
+            **_run(3, "error", replicate=1, hypothesis="h2"),
+            "answer": answers[1],
+            "blocked_attempts": 2,
+            "blocked_processes": 1,
+        },
+        {**_run(4, "completed", replicate=0, hypothesis="h1", permuted=True), "answer": False, "blocked_attempts": 1},
+        {**_run(5, "completed", replicate=0, hypothesis="h3"), "answer": None},
+    ]
+    runs[2]["hypothesis"] = "h2"
+    directory = tmp_path / "blinding"
+    directory.mkdir()
+    _write(directory, "experiments.jsonl", experiments)
+    _write(directory, "runs.jsonl", runs)
+    return directory
+
+
+def test_report_counts_refused_file_accesses_and_program_starts_per_arm(tmp_path):
+    report = report_from_bundle(_blinding_bundle(tmp_path, [True, False]))
+
+    assert report["rows"][0]["blinding"] == {
+        "n_runs": 5,
+        "runs_blocked": 3,
+        "blocked_attempts": 6,
+        "runs_blocked_processes": 2,
+        "blocked_processes": 5,
+    }
+    write_report(report, tmp_path / "out")
+    markdown = (tmp_path / "out" / "summary.md").read_text(encoding="utf-8")
+    assert "## Blinding" in markdown
+    assert (
+        "| model | arm | runs | runs with a refused file access | refused file accesses "
+        "| runs with a refused program start | refused program starts |"
+    ) in markdown
+    assert "| m | baseline | 5 | 3 | 6 | 2 | 5 |" in markdown
+    with (tmp_path / "out" / "summary.csv").open(encoding="utf-8", newline="") as handle:
+        table = list(csv.DictReader(handle))
+    assert table[0]["blinding_blocked_attempts"] == "6"
+    assert table[0]["blinding_runs_blocked"] == "3"
+    assert table[0]["blinding_blocked_processes"] == "5"
+    assert table[0]["blinding_runs_blocked_processes"] == "2"
+
+
+def test_report_lists_the_reference_verdict_of_every_hypothesis_and_does_not_warn_when_one_is_true(tmp_path):
+    report = report_from_bundle(_blinding_bundle(tmp_path, [True, False]))
+
+    assert report["reference"] == [
+        {"task": "t", "hypothesis": "h1", "verdict": True},
+        {"task": "t", "hypothesis": "h2", "verdict": False},
+        {"task": "t", "hypothesis": "h3", "verdict": None},
+    ]
+    assert report["warnings"] == []
+    write_report(report, tmp_path / "out")
+    markdown = (tmp_path / "out" / "summary.md").read_text(encoding="utf-8")
+    assert "## Reference verdicts" in markdown
+    assert "| t | h1 | True |" in markdown
+    assert "| t | h2 | False |" in markdown
+    assert "| t | h3 | undetermined |" in markdown
+    assert "WARNING" not in markdown
+
+
+def test_report_warns_that_power_is_undefined_when_no_hypothesis_has_a_true_reference(tmp_path):
+    report = report_from_bundle(_blinding_bundle(tmp_path, [False, None]))
+
+    assert report["rows"][0]["power"]["n"] == 0
+    assert len(report["warnings"]) == 1
+    write_report(report, tmp_path / "out")
+    markdown = (tmp_path / "out" / "summary.md").read_text(encoding="utf-8")
+    assert "> **WARNING:** no hypothesis has reference verdict True, so power is undefined" in markdown
+    assert markdown.index("WARNING") < markdown.index("## Outcomes")

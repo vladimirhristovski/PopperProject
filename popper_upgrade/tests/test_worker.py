@@ -10,7 +10,7 @@ from popper_upgrade import models
 from popper_upgrade.eval.spec import run_identity
 from popper_upgrade.serving.usage import UsageCounter
 from popper_upgrade.tests.fakes import VLLM_MODEL, FakeEmbedder, FakeSink, FakeUpstream, post_chat
-from popper_upgrade.tests.test_run_experiment import _snapshot, _write_spec
+from popper_upgrade.tests.test_run_experiment import _reference, _snapshot, _write_spec
 
 KEY = ("llama3.1:8b", "baseline", "gender_bias", "gender hypothesis one", 0, False)
 
@@ -128,6 +128,9 @@ def test_worker_environment_is_offline():
 @pytest.fixture
 def worker_setup(tmp_path, monkeypatch, sessions):
     _snapshot(tmp_path)
+    _reference(tmp_path / "data" / "generated")
+    _reference(tmp_path / "generated")
+    monkeypatch.setenv("POPPER_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr(worker.common, "_load_config", lambda: SimpleNamespace(DATA_DIR=tmp_path))
     monkeypatch.setattr(worker.common, "_export_serving_environment", lambda counter, model: None)
     monkeypatch.setattr(worker, "Embedder", FakeEmbedder)
@@ -198,3 +201,35 @@ def test_exit1_fault_fires_once_and_only_with_the_fake_backend(tmp_path, capsys)
     assert worker.injected_fault(args, armed) == 1
     assert "fault injected: worker_exit1" in capsys.readouterr().err
     assert worker.injected_fault(SimpleNamespace(part_dir=str(parts / "b")), armed) is None
+
+
+def test_worker_paths_are_absolute_before_the_agent_can_change_directory(tmp_path, worker_setup, sessions, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    original = worker.attach_serving
+
+    @contextlib.contextmanager
+    def moving(model, upstream_port=None):
+        with original(model, upstream_port) as counter:
+            monkeypatch.chdir(elsewhere)
+            yield counter
+
+    monkeypatch.setattr(worker, "attach_serving", moving)
+    argv = _argv(
+        tmp_path,
+        **{
+            "--spec": "spec.json",
+            "--library": "snap.json",
+            "--part-dir": "part",
+            "--log": "logs/worker.log",
+            "--data-dir": "generated",
+        },
+    )
+    _write_spec(tmp_path)
+
+    assert worker.main(argv) == 0
+
+    assert (tmp_path / "part" / "runs.jsonl").exists()
+    assert not (elsewhere / "part").exists() and not (elsewhere / "logs").exists()
+    assert sessions[0].trajectory_dir == tmp_path / "part" / "trajectories"

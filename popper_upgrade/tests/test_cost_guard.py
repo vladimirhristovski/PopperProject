@@ -10,7 +10,7 @@ from popper_upgrade.eval.cost_guard import CostGuard, spec_value
 from popper_upgrade.eval.run_experiment import run_experiment
 from popper_upgrade.serving.usage import UsageCounter
 from popper_upgrade.tests.fakes import OLLAMA_MODEL, FakeEmbedder, FakeSink, write_snapshot
-from popper_upgrade.tests.test_run_experiment import DATASETS, HYPOTHESES, _write_spec
+from popper_upgrade.tests.test_run_experiment import DATASETS, HYPOTHESES, _reference, _write_spec
 
 PRICING = {"input": 2, "cache_read": 0.1, "cache_write": 2.5, "output": 10}
 PAID = {**OLLAMA_MODEL, "pricing": PRICING, "budget_eur": 5}
@@ -67,6 +67,7 @@ def _snapshot(tmp_path, model=PAID):
 
 
 def _run(tmp_path, guard, spec=None, model=PAID):
+    _reference(tmp_path)
     return run_experiment(
         spec or _write_spec(tmp_path),
         "llama3.1:8b",

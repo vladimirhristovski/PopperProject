@@ -2,7 +2,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from popper_upgrade.answers.items import ANSWER_TABLES, TABLES, answering_models, items_sha256
+from popper_upgrade.answers.items import ANSWER_TABLES, TABLES, answering_models, items_sha256, write_atomic
 from popper_upgrade.answers.prompts import template_hash
 
 MANIFEST_NAME = "manifest.json"
@@ -45,8 +45,7 @@ def write_manifest(items, out_dir, models=None, registry_dir=None):
     manifest = expected_manifest(items, models)
     manifest["csv_sha256"] = {_csv(out_dir, table).name: file_sha256(_csv(out_dir, table)) for table in TABLES}
     manifest["data_sha256"] = data_sha256(out_dir)
-    path = Path(out_dir) / MANIFEST_NAME
-    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    write_atomic(Path(out_dir) / MANIFEST_NAME, json.dumps(manifest, indent=2) + "\n")
     return manifest
 
 

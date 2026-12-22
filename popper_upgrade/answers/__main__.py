@@ -3,6 +3,7 @@ import json
 import sys
 
 from popper_upgrade.answers.items import (
+    NO_POSITIVE_VERDICTS,
     TABLES,
     answering_models,
     check_registry_counts,
@@ -55,6 +56,8 @@ def _reference(args):
     reference = write_reference(args.out)
     for text, entry in reference["eval"].items():
         print(f"{entry['verdict']}\t{entry['test']}\tz={entry['statistic']}\t{text}")
+    if not any(entry["verdict"] is True for entry in reference["eval"].values()):
+        print(f"WARNING: {NO_POSITIVE_VERDICTS}", file=sys.stderr)
     return 0
 
 

@@ -1,22 +1,29 @@
 import hashlib
 import json
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from cluster.common import PermanentStop
+from cluster.common import PermanentStop, RetryableStop
 from popper_upgrade.reviewer.reviewer import REVIEWER_SYSTEM_PROMPT
 from popper_upgrade.skills.curator import CURATOR_SYSTEM_PROMPT
 from popper_upgrade.skills.schema import Skill
 
 FIXTURE = Path(__file__).resolve().parent / "judge_canary.json"
 REPORT = "judge_canary.json"
-PASS, FAIL = "PASS", "FAIL"
+PASS, FAIL, ERROR = "PASS", "FAIL", "ERROR"
+JUDGE_ATTEMPTS = 3
+RETRY_PAUSE_S = 2.0
 APPROVE, REJECT = "approve", "reject"
 DOMAIN = "social science"
 
 
 class JudgeCanaryFailed(PermanentStop):
+    pass
+
+
+class JudgeCallsFailed(RetryableStop):
     pass
 
 
@@ -89,36 +96,36 @@ def _skill(entry):
     )
 
 
-def _curate(curator, entries):
-    results = []
-    for entry in entries:
+def _judged(identifier, call):
+    error = None
+    for attempt in range(JUDGE_ATTEMPTS):
+        if attempt:
+            time.sleep(RETRY_PAUSE_S)
         try:
-            decision = curator.review_candidate(_skill(entry), [], [])
-            results.append({"id": entry["id"], "approved": bool(decision.approved), "reason": decision.reason})
+            approved, reason = call()
         except Exception as e:
-            results.append({"id": entry["id"], "approved": None, "reason": f"error: {type(e).__name__}: {e}"})
-    return results
+            error = e
+            continue
+        return {"id": identifier, "approved": bool(approved), "reason": reason}
+    return {"id": identifier, "approved": None, "reason": f"error: {type(error).__name__}: {error}"}
+
+
+def _curate(curator, entries):
+    def decide(entry):
+        decision = curator.review_candidate(_skill(entry), [], [])
+        return decision.approved, decision.reason
+
+    return [_judged(entry["id"], lambda entry=entry: decide(entry)) for entry in entries]
 
 
 def _review(reviewer, entries, data):
-    results = []
-    for index, entry in enumerate(entries, 1):
-        try:
-            approved, reasoning = reviewer.review(
-                entry["hypothesis"], entry["proposal"], entry["prior_designs"], data=data
-            )
-            results.append(
-                {"id": f"{entry.get('kind', 'good')}-{index}", "approved": bool(approved), "reason": reasoning}
-            )
-        except Exception as e:
-            results.append(
-                {
-                    "id": f"{entry.get('kind', 'good')}-{index}",
-                    "approved": None,
-                    "reason": f"error: {type(e).__name__}: {e}",
-                }
-            )
-    return results
+    def decide(entry):
+        return reviewer.review(entry["hypothesis"], entry["proposal"], entry["prior_designs"], data=data)
+
+    return [
+        _judged(f"{entry.get('kind', 'good')}-{index}", lambda entry=entry: decide(entry))
+        for index, entry in enumerate(entries, 1)
+    ]
 
 
 def _count(results, wanted):
@@ -141,8 +148,13 @@ def run_judge_canary(curator, reviewer, fixture, model_name, fake=False):
     failures = [
         f"{name} {counts[name]} is below {thresholds[name]}" for name in thresholds if counts[name] < thresholds[name]
     ]
+    judged = [*real, *leaky, *good, *bad]
+    errors = sum(1 for item in judged if item["approved"] is None)
+    verdict = ERROR if errors else FAIL if failures else PASS
     return {
-        "verdict": FAIL if failures else PASS,
+        "verdict": verdict,
+        "errors": errors,
+        "calls": len(judged),
         "fake_backend": fake,
         "model": model_name,
         "fingerprint": fingerprint(fixture, model_name),
@@ -152,6 +164,16 @@ def run_judge_canary(curator, reviewer, fixture, model_name, fake=False):
         "curator": {"real": real, "leaky": leaky},
         "reviewer": {"good": good, "bad": bad},
     }
+
+
+def _calls_failed(report):
+    results = [*report["curator"]["real"], *report["curator"]["leaky"], *report["reviewer"]["good"]]
+    results += report["reviewer"]["bad"]
+    first = next(item["reason"] for item in results if item["approved"] is None)
+    return (
+        f"judge canary could not finish: {report['errors']} of {report['calls']} judge calls failed after "
+        f"{JUDGE_ATTEMPTS} tries each, so the judges were not measured ({first})"
+    )
 
 
 def previous_pass(workdir, fixture, model_name):
@@ -180,6 +202,8 @@ def check_judges(workdir, model_row, port, fake, say=print, fixture=None, build=
     (Path(workdir) / REPORT).write_text(json.dumps(report, indent=2), encoding="utf-8")
     counts = report["counts"]
     say(f"judge canary {report['verdict']}: " + ", ".join(f"{name} {value}" for name, value in counts.items()))
+    if report["verdict"] == ERROR:
+        raise JudgeCallsFailed(_calls_failed(report))
     if report["verdict"] != PASS:
         raise JudgeCanaryFailed("judge canary failed: " + "; ".join(report["failures"]))
     return report

@@ -286,3 +286,143 @@ def test_data_tables_reads_loader_after_prepare(monkeypatch):
     runner.prepare()
 
     assert runner.data_tables() == {"df_t": "frame"}
+
+
+def _repl_popper(code, cwd_seen, log_observation=True):
+    import logging
+
+    from popper.react_utils import CustomPythonAstREPLTool
+
+    class Popper(_FakePopper):
+        def validate(self, hypothesis):
+            cwd_seen.append(os.getcwd())
+            if logging.getLogger().handlers == []:
+                logging.getLogger().addHandler(logging.StreamHandler())
+            observation = CustomPythonAstREPLTool()._run(code + "\nNone")
+            if log_observation:
+                self.agent.log["executor"].append(f"Observation: {observation}")
+            return super().validate(hypothesis)
+
+    return Popper
+
+
+def test_validate_runs_the_agent_in_an_empty_directory_and_counts_refused_reads(monkeypatch, tmp_path):
+    from popper_upgrade.blinding import BLOCKED_MESSAGE
+
+    secret = tmp_path / "generated" / "reference.json"
+    secret.parent.mkdir()
+    secret.write_text("{}", encoding="utf-8")
+    seen = []
+    code = f"open({str(secret)!r}).read()"
+    monkeypatch.setattr(runner_module, "Popper", _repl_popper(code, seen))
+    monkeypatch.chdir(tmp_path)
+    runner = PopperRunner(llm="claude-sonnet-4-5", protected_paths=[secret.parent])
+
+    trajectory = runner.validate("h")
+
+    assert seen[0] != str(tmp_path)
+    assert os.getcwd() == str(tmp_path)
+    assert not os.path.exists(seen[0])
+    assert runner.blocked_attempts == 1
+    assert BLOCKED_MESSAGE in trajectory.log["executor"][0]
+
+
+def test_refused_reads_are_counted_even_when_the_trajectory_does_not_show_them(monkeypatch, tmp_path):
+    secret = tmp_path / "generated" / "reference.json"
+    secret.parent.mkdir()
+    secret.write_text("{}", encoding="utf-8")
+    code = f"open({str(secret)!r}).read()"
+    monkeypatch.setattr(runner_module, "Popper", _repl_popper(code, [], log_observation=False))
+    runner = PopperRunner(llm="claude-sonnet-4-5", protected_paths=[secret.parent])
+
+    runner.validate("h")
+
+    assert runner.blocked_attempts == 1
+
+
+def test_a_trajectory_with_the_message_counts_when_the_child_process_kept_no_tally(monkeypatch):
+    from popper_upgrade.blinding import BLOCKED_MESSAGE
+
+    class Popper(_FakePopper):
+        def validate(self, hypothesis):
+            self.agent.log["executor"] += [f"Traceback ... PermissionError: {BLOCKED_MESSAGE}"] * 3
+            return super().validate(hypothesis)
+
+    monkeypatch.setattr(runner_module, "Popper", Popper)
+    runner = PopperRunner(llm="claude-sonnet-4-5")
+
+    runner.validate("h")
+
+    assert runner.blocked_attempts == 3
+    assert runner.blocked_processes == 0
+
+
+def test_process_refusals_are_counted_apart_from_file_refusals(monkeypatch):
+    from popper_upgrade.blinding import BLOCKED_MESSAGE, BLOCKED_PROCESS_MESSAGE
+
+    class Popper(_FakePopper):
+        def validate(self, hypothesis):
+            self.agent.log["executor"] += [f"PermissionError: {BLOCKED_PROCESS_MESSAGE}"] * 4
+            self.agent.log["executor"] += [f"PermissionError: {BLOCKED_MESSAGE}"]
+            return super().validate(hypothesis)
+
+    monkeypatch.setattr(runner_module, "Popper", Popper)
+    runner = PopperRunner(llm="claude-sonnet-4-5")
+
+    runner.validate("h")
+
+    assert (runner.blocked_attempts, runner.blocked_processes) == (1, 4)
+
+
+def test_process_refusals_are_counted_even_when_the_trajectory_does_not_show_them(monkeypatch, tmp_path):
+    code = "import subprocess, sys\nsubprocess.run([sys.executable, '-m', 'pip', 'install', 'x'])"
+    monkeypatch.setattr(runner_module, "Popper", _repl_popper(code, [], log_observation=False))
+    runner = PopperRunner(llm="claude-sonnet-4-5", protected_paths=[tmp_path])
+
+    runner.validate("h")
+
+    assert (runner.blocked_attempts, runner.blocked_processes) == (0, 1)
+
+
+def test_validate_restores_the_directory_and_keeps_the_count_when_the_agent_run_fails(monkeypatch, tmp_path):
+    secret = tmp_path / "generated" / "reference.json"
+    secret.parent.mkdir()
+    secret.write_text("{}", encoding="utf-8")
+    seen = []
+
+    class Failing(_repl_popper(f"open({str(secret)!r}).read()", seen)):
+        def validate(self, hypothesis):
+            try:
+                super().validate(hypothesis)
+            finally:
+                raise RuntimeError("model server died")
+
+    monkeypatch.setattr(runner_module, "Popper", Failing)
+    monkeypatch.chdir(tmp_path)
+    runner = PopperRunner(llm="claude-sonnet-4-5", protected_paths=[secret.parent])
+
+    with pytest.raises(RuntimeError, match="model server died"):
+        runner.validate("h")
+
+    assert os.getcwd() == str(tmp_path)
+    assert not os.path.exists(seen[0])
+    assert runner.blocked_attempts == 1
+
+
+def test_the_loader_reads_its_files_before_the_agent_runs(monkeypatch, tmp_path):
+    data = tmp_path / "generated"
+    data.mkdir()
+    (data / "table.csv").write_text("a\n1\n", encoding="utf-8")
+    loaded = []
+
+    def factory():
+        loaded.append((data / "table.csv").read_text(encoding="utf-8"))
+        return _FakeLoader()
+
+    monkeypatch.setattr(runner_module, "Popper", _FakePopper)
+    runner = PopperRunner(llm="claude-sonnet-4-5", data_loader_factory=factory, protected_paths=[data])
+
+    runner.validate("h")
+
+    assert loaded == ["a\n1\n"]
+    assert runner.blocked_attempts == 0

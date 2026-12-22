@@ -47,6 +47,31 @@ def accuracy(runs):
     return _rate(sum(1 for run in labelled if bool(run.get("res")) == run["answer"]), len(labelled))
 
 
+def blinding(runs):
+    files = [run.get("blocked_attempts") or 0 for run in runs]
+    processes = [run.get("blocked_processes") or 0 for run in runs]
+    return {
+        "n_runs": len(runs),
+        "runs_blocked": sum(1 for count in files if count),
+        "blocked_attempts": sum(files),
+        "runs_blocked_processes": sum(1 for count in processes if count),
+        "blocked_processes": sum(processes),
+    }
+
+
+def reference_verdicts(runs):
+    verdicts = {}
+    for run in runs:
+        if run.get("permuted") or "hypothesis" not in run:
+            continue
+        key = (run.get("task"), run["hypothesis"])
+        answer = run.get("answer")
+        verdicts[key] = answer if isinstance(answer, bool) else verdicts.get(key)
+    return [
+        {"task": task, "hypothesis": text, "verdict": verdict} for (task, text), verdict in sorted(verdicts.items())
+    ]
+
+
 def _is_zero_test(run):
     return run.get("status") == "completed" and run.get("n_tests") == 0
 

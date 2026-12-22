@@ -3,8 +3,13 @@ import json
 import pytest
 
 from cluster import judge_canary as canary
-from cluster.common import PermanentStop
+from cluster.common import PermanentStop, RetryableStop
 from popper_upgrade.skills.curator import CRITERIA, CuratorDecision
+
+
+@pytest.fixture(autouse=True)
+def no_pause(monkeypatch):
+    monkeypatch.setattr(canary, "RETRY_PAUSE_S", 0)
 
 
 @pytest.fixture
@@ -146,7 +151,7 @@ def test_a_judge_error_is_neither_an_approval_nor_a_rejection(fixture):
 
     report = canary.run_judge_canary(curator, reviewer, fixture, "model")
 
-    assert report["verdict"] == canary.FAIL
+    assert report["verdict"] == canary.ERROR and report["errors"] == 8 + 4
     assert report["counts"]["real_approved"] == 0 and report["counts"]["leaky_rejected"] == 0
     assert report["curator"]["real"][0]["approved"] is None
     assert "RuntimeError" in report["curator"]["real"][0]["reason"]
@@ -207,3 +212,88 @@ def test_the_real_judges_are_built_for_the_agent_model_behind_the_proxy_port(tmp
     kwargs, skills, reviewer, extractor, guided = built[0]
     assert kwargs["llm"] == "Qwen/Qwen3.8-27B" and kwargs["server_port"] == 4321
     assert (skills, reviewer, extractor, guided) == (True, True, False, True)
+
+
+class Flaky:
+    def __init__(self, failures):
+        self.failures = failures
+        self.calls = 0
+
+    def attempt(self):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise TimeoutError("judge timed out")
+
+
+def test_a_transient_judge_error_is_retried_and_the_canary_still_passes(fixture):
+    flaky = Flaky(2)
+
+    class FlakyCurator(Curator):
+        def review_candidate(self, skill, approved_library, precedents):
+            flaky.attempt()
+            return super().review_candidate(skill, approved_library, precedents)
+
+    curator = FlakyCurator(lambda skill: skill.id.startswith("real"))
+    _, reviewer = canary.fake_judges(fixture)
+
+    report = canary.run_judge_canary(curator, reviewer, fixture, "model")
+
+    assert report["verdict"] == canary.PASS and report["errors"] == 0
+    assert report["curator"]["real"][0]["approved"] is True
+    assert flaky.calls == 2 + 12
+
+
+def test_each_judge_call_is_tried_three_times(fixture):
+    flaky = Flaky(10**6)
+
+    class DeadCurator(Curator):
+        def review_candidate(self, skill, approved_library, precedents):
+            flaky.attempt()
+
+    _, reviewer = canary.fake_judges(fixture)
+
+    report = canary.run_judge_canary(DeadCurator(lambda skill: True), reviewer, fixture, "model")
+
+    assert flaky.calls == 12 * canary.JUDGE_ATTEMPTS
+    assert report["errors"] == 12
+
+
+def test_judge_calls_that_keep_failing_stop_through_the_retryable_path_not_as_a_miscalibration(tmp_path, fixture):
+    def broken(skill):
+        raise TimeoutError("judge timed out")
+
+    def build(kwargs, skills, reviewer, extractor, guided):
+        return Curator(broken), Reviewer(lambda proposal: True), None
+
+    with pytest.raises(canary.JudgeCallsFailed, match="12 of 18 judge calls failed") as raised:
+        canary.check_judges(
+            tmp_path,
+            {"name": "m", "backend": "vllm", "port": 8001, "served_model_id": "x"},
+            4321,
+            False,
+            build=build,
+            say=lambda line: None,
+        )
+
+    assert isinstance(raised.value, RetryableStop) and not isinstance(raised.value, PermanentStop)
+    assert "TimeoutError" in str(raised.value)
+    assert json.loads((tmp_path / "judge_canary.json").read_text(encoding="utf-8"))["verdict"] == canary.ERROR
+    assert canary.previous_pass(tmp_path, fixture, "m") is False
+
+
+def test_a_miscalibrated_judge_with_no_call_errors_is_still_a_permanent_stop(tmp_path):
+    def build(kwargs, skills, reviewer, extractor, guided):
+        return Curator(lambda skill: True), Reviewer(lambda proposal: True), None
+
+    with pytest.raises(canary.JudgeCanaryFailed) as raised:
+        canary.check_judges(
+            tmp_path,
+            {"name": "m", "backend": "vllm", "port": 8001, "served_model_id": "x"},
+            4321,
+            False,
+            build=build,
+            say=lambda line: None,
+        )
+
+    assert isinstance(raised.value, PermanentStop) and not isinstance(raised.value, RetryableStop)
+    assert "calls failed" not in str(raised.value)

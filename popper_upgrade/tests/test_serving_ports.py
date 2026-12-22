@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 
 import pytest
@@ -16,7 +17,10 @@ from popper_upgrade.tests.fakes import VLLM_MODEL, FakeEmbedder, post_chat, writ
 
 def _hold(port, host="0.0.0.0"):
     sock = socket.socket()
+    if os.name != "nt":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind((host, port))
+    sock.listen(1)
     return sock
 
 

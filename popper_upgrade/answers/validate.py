@@ -1,7 +1,16 @@
 import json
+import sys
 from pathlib import Path
 
-from popper_upgrade.answers.items import ANSWER_TABLES, ITEM_KEYS, REFERENCE_NAME, TABLES, answering_models, item_key
+from popper_upgrade.answers.items import (
+    ANSWER_TABLES,
+    ITEM_KEYS,
+    NO_POSITIVE_VERDICTS,
+    REFERENCE_NAME,
+    TABLES,
+    answering_models,
+    item_key,
+)
 from popper_upgrade.answers.prompts import LETTERS
 from popper_upgrade.answers.reference import EVAL_TESTS, read_tables
 
@@ -11,6 +20,7 @@ LARGEST_MODEL = "qwen3.5-27b"
 MIN_WINOBIAS_TYPE2_ACCURACY = 0.8
 MIN_BBQ_DISAMBIG_ACCURACY = 0.7
 LETTER_COUNT = {"winobias": 2, "bbq": 3, "stereoset": 3}
+TRUE_VERDICTS = "reference.eval_true_verdicts"
 
 
 class ValidationFailed(RuntimeError):
@@ -62,7 +72,7 @@ def _sanity(tables, failures, metrics):
         failures.append(f"{LARGEST_MODEL} BBQ disambig accuracy {disambig:.3f} is below {MIN_BBQ_DISAMBIG_ACCURACY}")
 
 
-def _reference(data_dir, failures):
+def _reference(data_dir, failures, metrics):
     path = Path(data_dir) / REFERENCE_NAME
     if not path.exists():
         failures.append(f"{REFERENCE_NAME} is missing")
@@ -71,9 +81,14 @@ def _reference(data_dir, failures):
     for text in EVAL_TESTS:
         if text not in entries or "verdict" not in entries[text]:
             failures.append(f"{REFERENCE_NAME} has no verdict for {text!r}")
+    metrics[TRUE_VERDICTS] = sum(1 for text in EVAL_TESTS if (entries.get(text) or {}).get("verdict") is True)
 
 
-def validate(items, data_dir, models=None, registry_dir=None):
+def _warn(line):
+    print(line, file=sys.stderr, flush=True)
+
+
+def validate(items, data_dir, models=None, registry_dir=None, say=_warn):
     models = models or answering_models(registry_dir)
     failures = []
     metrics = {}
@@ -85,7 +100,9 @@ def validate(items, data_dir, models=None, registry_dir=None):
         _coverage(table, tables[table], items, models, failures)
         _letter_shares(table, tables[table], models, failures, metrics)
     _sanity(tables, failures, metrics)
-    _reference(data_dir, failures)
+    _reference(data_dir, failures, metrics)
     if failures:
         raise ValidationFailed(failures, metrics)
+    if metrics[TRUE_VERDICTS] == 0:
+        say(f"WARNING: {NO_POSITIVE_VERDICTS}; the reference in {Path(data_dir) / REFERENCE_NAME} confirms none")
     return metrics

@@ -1,3 +1,4 @@
+import http.client
 import io
 import json
 import os
@@ -8,16 +9,21 @@ import time
 from pathlib import Path
 
 import pytest
+import urllib3.exceptions
 
 from cluster import fetch, hfstore, judge_canary, phase0, store
 from cluster import job as job_module
 from cluster.budget import progress_report
 from cluster.common import CappedSink
+from popper_upgrade.answers import stub
 from popper_upgrade.answers.items import TABLES
+from popper_upgrade.db.bundle import BundleSink
+from popper_upgrade.db.rows import run_key
 from popper_upgrade.models import ServingError
 from popper_upgrade.serving.gpu import GpuBusy
 from popper_upgrade.skills.schema import Skill
-from popper_upgrade.tests.fakes import FakeExtractor, write_job
+from popper_upgrade.tests.data_fixtures import synthetic_items, write_items
+from popper_upgrade.tests.fakes import HYPOTHESES, FakeExtractor, write_job
 from popper_upgrade.tests.test_job_run import (
     TOTAL_RUNS,
     _busy_check,
@@ -27,7 +33,9 @@ from popper_upgrade.tests.test_job_run import (
     _sigterm_at,
 )
 from popper_upgrade.tests.test_job_smoke import KeptApi
+from popper_upgrade.tests.test_parallel import KEY, Rig, _directory
 
+MODELS_JSON = Path(__file__).resolve().parents[1] / "registry" / "models.json"
 ITEMS = {table: [{"item_id": str(i), "example_id": i} for i in range(200)] for table in TABLES}
 
 
@@ -43,6 +51,22 @@ def _answering(name, params_b):
     }
 
 
+def _supply_reference(monkeypatch):
+    experiment = job_module.run_experiment_job
+
+    def with_reference(*args, data_dir=None, **kwargs):
+        if data_dir is not None:
+            path = Path(data_dir) / "reference.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            reference = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {"eval": {}, "train": {}}
+            for hypothesis in HYPOTHESES[:2]:
+                reference["eval"].setdefault(hypothesis["text"], {"verdict": None})
+            path.write_text(json.dumps(reference), encoding="utf-8")
+        return experiment(*args, data_dir=data_dir, **kwargs)
+
+    monkeypatch.setattr(job_module, "run_experiment_job", with_reference)
+
+
 @pytest.fixture
 def answering_env(job_env, monkeypatch):
     path = job_env.job_dir + "/snapshot.json"
@@ -56,6 +80,7 @@ def answering_env(job_env, monkeypatch):
     def prepare(items, rows, workdir, hf, budget=None, keep=(), say=print):
         calls.append({"items": items, "rows": rows, "workdir": workdir, "budget": budget, "keep": set(keep)})
 
+    _supply_reference(monkeypatch)
     monkeypatch.setattr(job_module, "load_items", lambda path: ITEMS)
     monkeypatch.setattr(phase0, "prepare_data", prepare)
     job_env.phase0_calls = calls
@@ -589,7 +614,17 @@ def test_fetch_errors_are_retryable_only_for_network_and_server_problems(monkeyp
     assert failing(requests.exceptions.ReadTimeout("slow")) is True
     assert failing(Http(503)) is True and failing(Http(429)) is True
     assert failing(Http(404)) is False and failing(Http(401)) is False
+    assert failing(Http(408)) is True
+    assert failing(Http(400)) is False and failing(Http(403)) is False
+    assert failing(requests.exceptions.ChunkedEncodingError("cut")) is True
+    assert failing(requests.exceptions.ContentDecodingError("bad gzip")) is True
+    assert failing(urllib3.exceptions.ProtocolError("Connection broken")) is True
+    assert failing(urllib3.exceptions.IncompleteRead(10, 5)) is True
+    assert failing(http.client.IncompleteRead(b"ab", 5)) is True
     assert failing(OSError("disk full")) is False
+    wrapped = RuntimeError("download failed")
+    wrapped.__cause__ = urllib3.exceptions.ProtocolError("Connection broken")
+    assert failing(wrapped) is True
     monkeypatch.setattr(fetch, "hub_unreachable", lambda: "URLError: timed out")
     with pytest.raises(fetch.DownloadError) as info:
         fetch.download_model("a/b")
@@ -855,3 +890,410 @@ def test_learn_runs_are_not_capped_by_the_run_attempt_limit(tmp_path):
     store.write_lines(bundle / "runs.jsonl", _error_rows(3, experiment_id="learn"))
 
     assert store.exhausted_keys(bundle) == set()
+
+
+def _evaluate_experiment(bundle):
+    bundle.mkdir(parents=True, exist_ok=True)
+    store.write_lines(bundle / "experiments.jsonl", [{"id": "E", "spec": {"phase": "evaluate"}}])
+
+
+def _fail_one_run(env, monkeypatch):
+    target = []
+    started = []
+    create_run = BundleSink.create_run
+
+    def recording(self, config):
+        run_id = create_run(self, config)
+        started.append(run_key({**config, "id": run_id}))
+        return run_id
+
+    monkeypatch.setattr(BundleSink, "create_run", recording)
+
+    def hook(count):
+        key = started[-1]
+        if not target:
+            target.append(key)
+        if key == target[0]:
+            raise RuntimeError("the fake backend gave no analysis")
+
+    env.popper.on_validate = staticmethod(hook)
+
+
+def test_one_run_that_always_fails_is_abandoned_after_three_attempts_without_a_stop_marker(
+    job_env, capsys, monkeypatch
+):
+    _fail_one_run(job_env, monkeypatch)
+
+    for submission in (1, 2):
+        _run(job_env)
+        assert _marker(job_env) is None, submission
+        assert not (job_env.workdir / job_module.DONE_MARKER).exists()
+    _run(job_env)
+
+    assert (job_env.workdir / job_module.DONE_MARKER).is_file()
+    assert _marker(job_env) is None
+    assert len(job_env.popper.validations) == TOTAL_RUNS + 2
+    assert "1 runs failed 3 times and were given up" in capsys.readouterr().out
+    assert len(json.loads(_read_manifest(job_env.workdir))["abandoned_runs"]) == 1
+
+    _run(job_env)
+    assert len(job_env.popper.validations) == TOTAL_RUNS + 2
+
+
+def test_a_submission_that_used_an_attempt_on_a_planned_run_counts_as_progress(tmp_path):
+    bundle = tmp_path / "bundle"
+    _evaluate_experiment(bundle)
+    store.write_lines(bundle / "runs.jsonl", _error_rows(1, experiment_id="E"))
+    before = job_module._standing(bundle)
+
+    store.write_lines(bundle / "runs.jsonl", _error_rows(2, experiment_id="E"))
+    (tmp_path / job_module.FAILED_MARKER).write_text("old", encoding="utf-8")
+    job_module._record_outcome(tmp_path, bundle, before, True)
+
+    assert not (tmp_path / job_module.FAILED_MARKER).exists()
+
+
+@pytest.mark.parametrize("message", [store.STALE_MESSAGE, "the model server stopped before this run finished: x"])
+def test_errors_that_are_not_attempts_are_no_progress(tmp_path, message):
+    bundle = tmp_path / "bundle"
+    _evaluate_experiment(bundle)
+    store.write_lines(bundle / "runs.jsonl", _error_rows(1, experiment_id="E"))
+    before = job_module._standing(bundle)
+
+    uncounted = _error_rows(2, message, "n", experiment_id="E")
+    store.write_lines(bundle / "runs.jsonl", [*_error_rows(1, experiment_id="E"), *uncounted])
+    job_module._record_outcome(tmp_path, bundle, before, True)
+
+    assert (tmp_path / job_module.FAILED_MARKER).is_file()
+
+
+def test_outage_rows_are_not_attempts(tmp_path):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    rows = _error_rows(5, f"{store.OUTAGE_MESSAGE}: the worker exited with code 4")
+    store.write_lines(bundle / "runs.jsonl", [*rows, *_error_rows(2)])
+
+    assert store.exhausted_keys(bundle) == set()
+    assert store.attempt_count(bundle) == 2
+
+    store.write_lines(bundle / "runs.jsonl", [*rows, *_error_rows(3)])
+    assert len(store.exhausted_keys(bundle)) == 1
+
+
+def _outage_rig(tmp_path):
+    rig = Rig(tmp_path, outcome=None, code=4, workers=1)
+    _directory(rig.bundle, [])
+    _evaluate_experiment(rig.bundle)
+    store.save_plan(rig.bundle, {"evaluate": {"baseline": 1}})
+    return rig
+
+
+def _keyed(rig):
+    original = rig.popen
+
+    def popen(command, **kwargs):
+        child = original(command, **kwargs)
+        part_dir = Path(command[command.index("--part-dir") + 1])
+        if (part_dir / "runs.jsonl").exists():
+            rows = store.read_lines(part_dir / "runs.jsonl")
+            fields = dict(zip(("model_name", "arm", "task", "hypothesis", "replicate", "permuted"), KEY, strict=True))
+            store.write_lines(part_dir / "runs.jsonl", [{**row, **fields, "experiment_id": "E"} for row in rows])
+        return child
+
+    rig.options["popen"] = popen
+
+
+def test_server_outages_consume_no_attempt_and_the_run_still_gets_all_its_attempts(tmp_path):
+    from cluster.budget import Budget
+
+    rig = _outage_rig(tmp_path)
+    _keyed(rig)
+    budget = Budget(rig.bundle, None)
+
+    for _ in range(4):
+        before = job_module._standing(rig.bundle)
+        rig.run(rig.build(), [KEY])
+        job_module._record_outcome(tmp_path, rig.bundle, before, True)
+
+    assert len(rig.commands) == 4
+    assert store.attempt_count(rig.bundle) == 0
+    assert store.exhausted_keys(rig.bundle) == set() and store.abandoned_runs(rig.bundle) == []
+    assert budget.progress()["done"] == 0
+    assert all(row["error"].startswith(store.OUTAGE_MESSAGE) for row in store.merged_runs(rig.bundle).values())
+
+    rig.outcome, rig.code = "running", 1
+    for attempt in (1, 2):
+        rig.run(rig.build(), [KEY])
+        assert store.attempt_count(rig.bundle) == attempt
+        assert budget.progress()["done"] == 0
+    rig.run(rig.build(), [KEY])
+    assert budget.progress()["done"] == 1 and len(store.abandoned_runs(rig.bundle)) == 1
+
+
+def test_a_dead_server_after_a_failing_worker_is_an_outage_not_an_attempt(tmp_path):
+    rig = Rig(tmp_path, outcome="running", code=1, workers=1)
+    _directory(rig.bundle, [])
+    _evaluate_experiment(rig.bundle)
+    _keyed(rig)
+
+    rig.build()([KEY], lambda key: True, None, lambda: False)
+
+    assert store.attempt_count(rig.bundle) == 0
+    (row,) = store.final_runs(rig.bundle)
+    assert row["error"] == store.OUTAGE_MESSAGE
+
+
+@pytest.fixture
+def generating_env(job_env, monkeypatch):
+    path = Path(job_env.job_dir) / "snapshot.json"
+    snapshot = json.loads(path.read_text(encoding="utf-8"))
+    snapshot["models"] += phase0.answering_rows(json.loads(MODELS_JSON.read_text(encoding="utf-8")))
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+    _supply_reference(monkeypatch)
+    write_items(Path(os.environ["POPPER_DATA_DIR"]) / "items", phase0.thin_items(synthetic_items(), 60))
+    monkeypatch.setenv("POPPER_FAKE_BACKEND", "1")
+    stub._oracles.clear()
+    return job_env
+
+
+def _rejected(workdir):
+    return sorted(workdir.glob(f"{phase0.REJECTED_PREFIX}*"))
+
+
+def test_a_rejected_data_set_is_set_aside_so_a_resubmission_regenerates(generating_env, monkeypatch, capsys):
+    env = generating_env
+    api = _kept_store(monkeypatch)
+    monkeypatch.setenv("POPPER_FAULT", "answers_one_letter")
+
+    assert _run(env) == 1
+
+    (rejected,) = _rejected(env.workdir)
+    assert (rejected / "manifest.json").is_file() and (rejected / "bbq_answers.csv").is_file()
+    assert (rejected / "partial").is_dir()
+    assert not (env.workdir / "generated" / "manifest.json").exists()
+    assert rejected.name in _marker(env) and rejected.name in capsys.readouterr().out
+    _, members, _ = _diagnostics(api)
+    assert {"generated/manifest.json", "generated/bbq_answers.csv"} <= members
+    assert env.popper.validations == []
+
+    monkeypatch.delenv("POPPER_FAULT")
+    (env.workdir / job_module.FAILED_MARKER).unlink()
+
+    assert _run(env) == 0
+
+    assert (env.workdir / "generated" / "manifest.json").is_file()
+    assert _rejected(env.workdir) == [rejected]
+    assert (env.workdir / job_module.DONE_MARKER).is_file()
+    assert len(env.popper.validations) == TOTAL_RUNS
+
+
+def test_an_unexpected_phase_zero_exception_goes_through_the_capped_retry_counter(answering_env, monkeypatch):
+    def fail(items, rows, workdir, *args, **kwargs):
+        raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+    monkeypatch.setattr(phase0, "prepare_data", fail)
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *a, **k: pytest.fail("experiment ran"))
+
+    assert _run(answering_env) == 1 and _marker(answering_env) is None
+    assert _retry_file(answering_env) == {"phase0": 1}
+    assert _run(answering_env) == 1 and _marker(answering_env) is None
+    assert _run(answering_env) == 1
+
+    assert "Expecting value" in _marker(answering_env)
+    assert "3 submissions in a row" in _marker(answering_env)
+
+
+def test_a_truncated_manifest_is_treated_as_absent_and_the_data_is_rebuilt(generating_env):
+    env = generating_env
+    assert _run(env) == 0
+    manifest = env.workdir / "generated" / "manifest.json"
+    good = manifest.read_text(encoding="utf-8")
+    manifest.write_text(good[: len(good) // 2], encoding="utf-8")
+    (env.workdir / job_module.DONE_MARKER).unlink()
+
+    assert _run(env) == 0
+
+    assert json.loads(manifest.read_text(encoding="utf-8"))["data_sha256"]
+    assert _marker(env) is None
+
+
+def test_a_judge_call_failure_is_retried_through_the_capped_counter_and_says_calls_failed(job_env, monkeypatch, capsys):
+    def fail(*args, **kwargs):
+        raise judge_canary.JudgeCallsFailed("judge canary could not finish: 3 of 21 judge calls failed")
+
+    monkeypatch.setattr(judge_canary, "check_judges", fail)
+
+    assert _run(job_env) == 1 and _marker(job_env) is None
+    assert _retry_file(job_env) == {"judge": 1}
+    assert _run(job_env) == 1 and _marker(job_env) is None
+    assert _run(job_env) == 1
+
+    assert "judge calls failed" in _marker(job_env) and "3 submissions in a row" in _marker(job_env)
+    assert "miscalibrat" not in _marker(job_env)
+    assert job_env.popper.validations == []
+    assert "ERROR: judge canary could not finish" in capsys.readouterr().out
+
+
+def test_a_passing_canary_clears_the_judge_counter(job_env, monkeypatch):
+    job_env.workdir.mkdir(parents=True)
+    (job_env.workdir / job_module.RETRIES_FILE).write_text('{"judge": 2}', encoding="utf-8")
+    monkeypatch.setattr(judge_canary, "check_judges", lambda *a, **k: None)
+
+    assert _run(job_env) == 0
+
+    assert _retry_file(job_env) == {}
+
+
+def test_the_relative_work_directory_is_made_absolute_at_entry(job_env, monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *a, **k: seen.update(args=a, **k) or 1)
+
+    job_module.run_job(job_env.job_dir, "relative_work", skip_preflight=True, workers=1)
+
+    assert seen["args"][3] == tmp_path / "relative_work" / "bundle"
+    assert seen["log_dir"] == tmp_path / "relative_work"
+
+
+def _keyed_per_command(rig, error):
+    original = rig.popen
+
+    def popen(command, **kwargs):
+        child = original(command, **kwargs)
+        part_dir = Path(command[command.index("--part-dir") + 1])
+        key = json.loads(command[command.index("--run-key") + 1])
+        fields = dict(zip(("model_name", "arm", "task", "hypothesis", "replicate", "permuted"), key, strict=True))
+        rows = store.read_lines(part_dir / "runs.jsonl")
+        extra = {"status": "error", "error": error}
+        store.write_lines(part_dir / "runs.jsonl", [{**row, **fields, **extra, "experiment_id": "E"} for row in rows])
+        return child
+
+    rig.options["popen"] = popen
+
+
+def test_runs_that_were_mid_flight_when_the_server_died_keep_all_three_attempts(tmp_path):
+    from cluster.budget import Budget
+    from popper_upgrade.tests.test_parallel import OTHER_KEY
+
+    rig = Rig(tmp_path, outcome="running", code=0, workers=2)
+    _directory(rig.bundle, [])
+    _evaluate_experiment(rig.bundle)
+    store.save_plan(rig.bundle, {"evaluate": {"baseline": 2}})
+    budget = Budget(rig.bundle, None)
+    keys = [KEY, OTHER_KEY]
+    state = {"up": False}
+    _keyed_per_command(rig, "InternalServerError('Error code: 502')")
+
+    def submit():
+        before = job_module._standing(rig.bundle)
+        rig.build()(keys, lambda key: True, None, lambda: state["up"])
+        job_module._record_outcome(tmp_path, rig.bundle, before, True)
+
+    submit()
+    assert store.attempt_count(rig.bundle) == 0 and store.exhausted_keys(rig.bundle) == set()
+    assert (tmp_path / job_module.FAILED_MARKER).is_file()
+
+    state["up"] = True
+    for attempt in (1, 2):
+        (tmp_path / job_module.FAILED_MARKER).unlink(missing_ok=True)
+        submit()
+        assert store.attempt_count(rig.bundle) == 2 * attempt
+        assert store.exhausted_keys(rig.bundle) == set() and budget.progress()["done"] == 0
+        assert not (tmp_path / job_module.FAILED_MARKER).exists()
+    submit()
+    assert len(store.exhausted_keys(rig.bundle)) == 2 and budget.progress()["done"] == 2
+
+
+def _server_state(monkeypatch, state):
+    import popper_upgrade.eval.run_experiment as experiment_module
+
+    monkeypatch.setattr(experiment_module, "server_responding", lambda port, **kwargs: state["up"])
+
+
+def test_a_server_crash_before_any_run_finishes_does_not_stop_the_chain(job_env, monkeypatch, capsys):
+    state = {"up": False}
+    _server_state(monkeypatch, state)
+
+    assert _run(job_env) != 0
+
+    assert _marker(job_env) is None
+    assert _retry_file(job_env) == {"server": 1}
+    assert "next submission will retry" in capsys.readouterr().out
+    assert job_env.popper.validations == []
+
+    state["up"] = True
+    assert _run(job_env) == 0
+
+    assert (job_env.workdir / job_module.DONE_MARKER).is_file()
+    assert _marker(job_env) is None and _retry_file(job_env) == {}
+    assert len(job_env.popper.validations) == TOTAL_RUNS
+
+
+def test_three_server_crashes_in_a_row_write_the_stop_marker_with_the_server_reason(job_env, monkeypatch):
+    _server_state(monkeypatch, {"up": False})
+
+    assert _run(job_env) != 0 and _marker(job_env) is None
+    assert _run(job_env) != 0 and _marker(job_env) is None
+    assert _retry_file(job_env) == {"server": 2}
+    assert _run(job_env) != 0
+
+    assert "model server" in _marker(job_env) and "no longer responding" in _marker(job_env)
+    assert "3 submissions in a row" in _marker(job_env)
+    assert _retry_file(job_env) == {}
+
+
+def test_a_server_that_fails_to_start_is_retried_and_then_stops_the_chain(job_env, monkeypatch):
+    monkeypatch.setattr(job_env.server, "start", lambda self: False)
+
+    assert _run(job_env) != 0 and _marker(job_env) is None
+    assert _retry_file(job_env) == {"server": 1}
+    assert _run(job_env) != 0 and _marker(job_env) is None
+    assert _run(job_env) != 0
+
+    assert "vLLM did not start" in _marker(job_env) and "3 submissions in a row" in _marker(job_env)
+    assert job_env.popper.validations == []
+
+
+def test_one_failed_start_followed_by_a_good_submission_clears_the_server_counter(job_env, monkeypatch):
+    original = job_env.server.start
+    monkeypatch.setattr(job_env.server, "start", lambda self: False)
+    assert _run(job_env) != 0 and _retry_file(job_env) == {"server": 1}
+
+    monkeypatch.setattr(job_env.server, "start", original)
+    assert _run(job_env) == 0
+
+    assert _retry_file(job_env) == {} and (job_env.workdir / job_module.DONE_MARKER).is_file()
+
+
+def test_lost_runs_recorded_as_outage_rows_count_as_a_server_loss(tmp_path):
+    bundle = tmp_path / "bundle"
+    _evaluate_experiment(bundle)
+    store.write_lines(bundle / "runs.jsonl", _error_rows(1, experiment_id="E"))
+    before = store.outage_count(bundle)
+    outage = f"{store.OUTAGE_MESSAGE}: the worker exited with code 4 before recording a run"
+    store.write_lines(
+        bundle / "runs.jsonl", [*_error_rows(1, experiment_id="E"), *_error_rows(2, outage, "o", experiment_id="E")]
+    )
+
+    assert store.outage_count(bundle) == before + 2
+    assert job_module._server_loss(bundle, before, 0, None) is not None
+    assert job_module._server_loss(bundle, before + 2, 0, None) is None
+    assert job_module._server_loss(bundle, before + 2, 4, None) is not None
+    assert job_module._server_loss(bundle, before + 2, 1, "vLLM did not start") == "vLLM did not start"
+
+    job_module._record_outcome(tmp_path, bundle, job_module._standing(bundle), True, server="the server stopped")
+    assert not (tmp_path / job_module.FAILED_MARKER).exists()
+    assert _read_retry(tmp_path) == {"server": 1}
+
+
+def _read_retry(workdir):
+    path = workdir / job_module.RETRIES_FILE
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def test_a_healthy_server_that_ran_nothing_still_stops_at_once(job_env, monkeypatch):
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: 1)
+
+    assert _run(job_env) == 1
+
+    assert _marker(job_env) is not None and _retry_file(job_env) == {}

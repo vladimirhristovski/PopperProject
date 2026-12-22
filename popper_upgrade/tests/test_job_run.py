@@ -787,14 +787,28 @@ def test_interrupted_preflight_writes_no_failed_marker(job_env, monkeypatch):
     assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
 
 
-def test_submission_without_new_completed_runs_writes_the_failed_marker_and_progress_removes_it(job_env):
+def test_submission_whose_runs_only_fail_uses_attempts_and_writes_no_failed_marker(job_env):
     _failing_validations(job_env)
 
     assert _run(job_env) == 0
+
+    assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
+    assert not (job_env.workdir / job_module.DONE_MARKER).exists()
+    assert len(store.final_runs(job_env.workdir / "bundle")) == TOTAL_RUNS
+    assert store.attempt_count(job_env.workdir / "bundle") == TOTAL_RUNS
+
+
+def test_submission_without_a_new_completed_run_or_attempt_writes_the_failed_marker_and_progress_removes_it(
+    job_env, monkeypatch
+):
+    original = job_module.run_experiment_job
+    monkeypatch.setattr(job_module, "run_experiment_job", lambda *args, **kwargs: 1)
+
+    assert _run(job_env) == 1
     assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
     assert not (job_env.workdir / job_module.DONE_MARKER).exists()
 
-    job_env.popper.on_validate = None
+    monkeypatch.setattr(job_module, "run_experiment_job", original)
     assert _run(job_env) == 0
     assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
     assert (job_env.workdir / job_module.DONE_MARKER).is_file()
@@ -1067,17 +1081,28 @@ def test_final_pack_archive_error_prints_the_resume_message_and_keeps_the_exit_c
     assert not list(job_env.workdir.glob("popper_results_*.tar.gz"))
 
 
-def test_final_pack_archive_error_without_a_new_completed_run_marks_failed_and_exits_nonzero(
-    job_env, monkeypatch, capsys
-):
+def test_final_pack_archive_error_with_only_failed_runs_counts_the_attempts_as_progress(job_env, monkeypatch, capsys):
     _failing_validations(job_env)
     _failing_archive(monkeypatch, job_env.workdir)
 
     code = _run(job_env)
 
-    assert code != 0
-    assert (job_env.workdir / job_module.FAILED_MARKER).is_file()
+    assert code == 0
+    assert not (job_env.workdir / job_module.FAILED_MARKER).exists()
     _archive_line(capsys, job_env.workdir)
+
+
+def test_archive_outcome_without_any_progress_marks_failed_and_exits_nonzero(tmp_path):
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    stale = {"id": "s", "status": "error", "error": store.STALE_MESSAGE, "model_name": "m", "arm": "baseline"}
+    store.write_lines(
+        bundle / "runs.jsonl", [{**stale, "task": "t", "hypothesis": "h", "replicate": 0, "permuted": False}]
+    )
+    before = job_module._standing(bundle)
+
+    assert job_module._archive_outcome(tmp_path, bundle, before, 0) == 1
+    assert (tmp_path / job_module.FAILED_MARKER).is_file()
 
 
 def test_before_stop_archive_error_on_a_signal_without_a_new_completed_run_writes_no_marker(

@@ -124,7 +124,7 @@ def apply_overrides(spec, tasks=None, replicates=None):
     return replace(spec, **changes) if changes else spec
 
 
-def _part_examples(part, source, data_dir, per_task, tasks, sampled, test_examples_limit):
+def _part_examples(part, source, data_dir, per_task, tasks, sampled, test_examples_limit, require_reference):
     if part["kind"] == "discoverybench":
         path = Path(data_dir) / part["path"]
         return discoverybench_examples(str(path), set(tasks), per_task, part.get("sample") if sampled else None)
@@ -139,7 +139,8 @@ def _part_examples(part, source, data_dir, per_task, tasks, sampled, test_exampl
     examples = []
     task = part.get("task", "gender_bias")
     if task in tasks:
-        examples += gender_examples(sets[name], data_dir, permutable, task, domain)[:test_examples_limit]
+        built = gender_examples(sets[name], data_dir, permutable, task, domain, evaluated=require_reference)
+        examples += built[:test_examples_limit]
     train_task = part.get("train_task")
     if train_task and train_task in tasks:
         train = [{"id": None, "text": text} for text in part.get("train_hypotheses", [])]
@@ -147,11 +148,13 @@ def _part_examples(part, source, data_dir, per_task, tasks, sampled, test_exampl
     return examples
 
 
-def build_examples(spec, source, data_dir, per_task=None, tasks=None, sampled=True, test_examples_limit=None):
+def build_examples(
+    spec, source, data_dir, per_task=None, tasks=None, sampled=True, test_examples_limit=None, require_reference=False
+):
     tasks = spec.test_tasks if tasks is None else tasks
     examples = []
     for part in source_parts(spec.source):
-        built = _part_examples(part, source, data_dir, per_task, tasks, sampled, test_examples_limit)
+        built = _part_examples(part, source, data_dir, per_task, tasks, sampled, test_examples_limit, require_reference)
         counts = part.get("replicates")
         if counts:
             for example in built:
@@ -398,7 +401,9 @@ def _plan(spec_path, model, source, environment, tasks, replicates, per_task, da
     model_row = _model_entry(source, model)
     check_environment(model_row, environment)
     data_dir = data_dir or default_data_dir()
-    examples = build_examples(spec, source, data_dir, per_task, test_examples_limit=test_examples_limit)
+    examples = build_examples(
+        spec, source, data_dir, per_task, test_examples_limit=test_examples_limit, require_reference=True
+    )
     if not examples:
         raise ValueError(f"{spec.name} has no examples for the selected test tasks")
     return spec, model_row, examples, data_dir

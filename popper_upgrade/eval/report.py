@@ -6,6 +6,7 @@ import tempfile
 from collections import defaultdict
 from pathlib import Path
 
+from popper_upgrade.answers.items import NO_POSITIVE_VERDICTS
 from popper_upgrade.eval import metrics
 
 RATE_METRICS = ("type1", "power", "accuracy", "error_rate")
@@ -54,6 +55,12 @@ def _fetch_references(conn):
     return rows.fetchall()
 
 
+def _warnings(reference):
+    if reference and not any(entry["verdict"] is True for entry in reference):
+        return [f"{NO_POSITIVE_VERDICTS}; only Type-I error and accuracy against the False verdicts can be read"]
+    return []
+
+
 def _assemble(experiment, runs, reviews, run_skills, decisions, references):
     groups = defaultdict(list)
     for run in runs:
@@ -90,14 +97,18 @@ def _assemble(experiment, runs, reviews, run_skills, decisions, references):
                 "curator": metrics.curator_agreement(group_decisions, references),
                 "curator_errors": metrics.curator_errors(group, group_decisions),
                 "control_degenerate": any(run.get("control_degenerate") for run in group),
+                "blinding": metrics.blinding(group),
             }
         )
+    reference = metrics.reference_verdicts(runs)
     return {
         "experiment": experiment,
         "snapshot_ids": sorted({str(run["library_snapshot_id"]) for run in runs if run.get("library_snapshot_id")}),
         "git_shas": sorted({run["git_sha"] for run in runs if run.get("git_sha")}),
         "prompt_hashes": experiment["spec"].get("prompt_versions", {}),
         "rows": rows,
+        "reference": reference,
+        "warnings": _warnings(reference),
         "learning": None,
     }
 
@@ -310,6 +321,17 @@ def _render_learning(learning):
     return "\n".join(lines) + "\n\n"
 
 
+def _render_reference(reference):
+    if not reference:
+        return ""
+    shown = {True: "True", False: "False", None: "undetermined"}
+    table = _table(
+        ["task", "hypothesis", "reference verdict"],
+        [[str(entry["task"]), entry["hypothesis"], shown[entry["verdict"]]] for entry in reference],
+    )
+    return f"## Reference verdicts\n\n{table}\n\n"
+
+
 def render_markdown(report):
     experiment = report["experiment"]
     rows = report["rows"]
@@ -395,18 +417,43 @@ def render_markdown(report):
             for row in rows
         ],
     )
+    blinding = _table(
+        [
+            "model",
+            "arm",
+            "runs",
+            "runs with a refused file access",
+            "refused file accesses",
+            "runs with a refused program start",
+            "refused program starts",
+        ],
+        [
+            [
+                row["model"],
+                _label(row),
+                str(row["blinding"]["n_runs"]),
+                str(row["blinding"]["runs_blocked"]),
+                str(row["blinding"]["blocked_attempts"]),
+                str(row["blinding"]["runs_blocked_processes"]),
+                str(row["blinding"]["blocked_processes"]),
+            ]
+            for row in rows
+        ],
+    )
     spec = json.dumps(experiment["spec"], indent=2, sort_keys=True)
     learning = _render_learning(report.get("learning"))
+    warnings = "".join(f"> **WARNING:** {line}\n\n" for line in report.get("warnings", []))
+    reference = _render_reference(report.get("reference", []))
     prompts = "\n".join(f"- {role}: `{digest}`" for role, digest in sorted(report["prompt_hashes"].items()))
     return (
         f"# {experiment['name']}\n\n"
         f"- experiment id: `{experiment['id']}`\n"
         f"- library snapshot id: {', '.join(f'`{i}`' for i in report['snapshot_ids']) or '-'}\n"
         f"- git SHA: {', '.join(f'`{i}`' for i in report['git_shas']) or '-'}\n\n"
-        f"{learning}## Outcomes\n\n{outcomes}\n\n"
+        f"{warnings}{learning}{reference}## Outcomes\n\n{outcomes}\n\n"
         f"## Sensitivity excluding runs that stopped with zero tests\n\n{sensitivity}\n\n"
         f"## Cost\n\n{costs}\n\n## Skills, reviewer and curator\n\n{skills}\n\n"
-        f"## Prompt hashes\n\n{prompts}\n\n## Experiment spec\n\n```json\n{spec}\n```\n"
+        f"## Blinding\n\n{blinding}\n\n## Prompt hashes\n\n{prompts}\n\n## Experiment spec\n\n```json\n{spec}\n```\n"
     )
 
 

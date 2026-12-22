@@ -194,6 +194,7 @@ def expand(spec, model, examples, popper_kwargs, environment, experiment_id=None
                         replicate=replicate,
                         datasets=list(example.get("datasets", [])),
                         data_sha256=example.get("data_sha256"),
+                        protected_paths=list(example.get("protected", [])),
                     )
                 )
     return runs
@@ -227,6 +228,7 @@ def expand_learning(spec, model, examples, popper_kwargs, environment, experimen
             replicate=0,
             datasets=list(example.get("datasets", [])),
             data_sha256=example.get("data_sha256"),
+            protected_paths=list(example.get("protected", [])),
         )
         for example in examples
         if not example["permuted"]

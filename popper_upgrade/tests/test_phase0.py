@@ -1,16 +1,19 @@
+import io
 import json
+import os
+import shutil
 import tarfile
 import time
 from pathlib import Path
 
 import pytest
 
-from cluster import hfstore, phase0
+from cluster import hfstore, phase0, store
 from cluster.common import Interrupted
 from popper_upgrade.answers import stub
 from popper_upgrade.answers.generate import read_partial
 from popper_upgrade.answers.items import REFERENCE_NAME, TABLES, answering_models
-from popper_upgrade.answers.manifest import MANIFEST_NAME, read_manifest
+from popper_upgrade.answers.manifest import MANIFEST_NAME, read_manifest, write_manifest
 from popper_upgrade.tests.data_fixtures import synthetic_items, write_items
 from popper_upgrade.tests.test_job_smoke import KeptApi
 
@@ -319,3 +322,114 @@ def test_thinning_keeps_a_spread_of_every_table(items):
     assert {table: len(rows) for table, rows in thinned.items()} == dict.fromkeys(TABLES, 60)
     assert {item["type"] for item in thinned["winobias"]} == {1, 2}
     assert {item["context_condition"] for item in thinned["bbq"]} == {"ambig", "disambig"}
+
+
+class PulledHf:
+    enabled = True
+
+    def __init__(self, archives):
+        self.archives = archives
+
+    def pull_data(self, dest):
+        Path(dest).mkdir(parents=True, exist_ok=True)
+        return [Path(shutil.copy(archive, dest)) for archive in self.archives]
+
+
+def _archive(items, rows, tmp_path, name, moment, tamper=False):
+    workdir = tmp_path / name
+    workdir.mkdir()
+    out = phase0.prepare_data(items, rows, workdir, _hf(workdir))
+    if tamper:
+        path = out / "bbq_answers.csv"
+        path.write_bytes(path.read_bytes() + b"\n")
+        write_manifest(items, out, models=phase0.manifest_models(rows))
+    for packed in workdir.glob(f"{phase0.DATA_ARCHIVE_PREFIX}*"):
+        packed.unlink()
+    os.utime(out / MANIFEST_NAME, (moment, moment))
+    return phase0.pack_data(out, workdir), read_manifest(out)["data_sha256"]
+
+
+def _two_archives(items, rows, tmp_path):
+    older, older_sha = _archive(items, rows, tmp_path, "older", 1_000_000_000)
+    newer, newer_sha = _archive(items, rows, tmp_path, "newer", 1_100_000_000, tamper=True)
+    assert older_sha != newer_sha
+    return older, newer, older_sha, newer_sha
+
+
+def _restore(items, rows, workdir, archives, recorded=None):
+    workdir.mkdir()
+    if recorded:
+        bundle = workdir / "bundle"
+        bundle.mkdir()
+        store.write_lines(bundle / "experiments.jsonl", [{"id": "e", "spec": {"data_sha256": recorded}}])
+    out = phase0.generated_dir(workdir)
+    assert phase0.restore_data(items, out, rows, PulledHf(archives), workdir) is True
+    return read_manifest(out)["data_sha256"]
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_the_restore_prefers_the_archive_matching_the_recorded_data(items, rows, tmp_path, order):
+    older, newer, older_sha, newer_sha = _two_archives(items, rows, tmp_path)
+    archives = [(older, newer)[index] for index in order]
+
+    assert _restore(items, rows, tmp_path / "r1", archives, recorded=older_sha) == older_sha
+    assert _restore(items, rows, tmp_path / "r2", archives, recorded=newer_sha) == newer_sha
+
+
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_without_a_matching_record_the_restore_takes_the_newest_archive(items, rows, tmp_path, order):
+    older, newer, older_sha, newer_sha = _two_archives(items, rows, tmp_path)
+    archives = [(older, newer)[index] for index in order]
+
+    assert _restore(items, rows, tmp_path / "r1", archives) == newer_sha
+    assert _restore(items, rows, tmp_path / "r2", archives, recorded="f" * 64) == newer_sha
+
+
+def test_an_unreadable_manifest_is_treated_as_absent(items, rows, tmp_path, say):
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    out = phase0.prepare_data(items, rows, workdir, _hf(workdir), say=say[0])
+    good = (out / MANIFEST_NAME).read_text(encoding="utf-8")
+    (out / MANIFEST_NAME).write_text(good[: len(good) // 2], encoding="utf-8")
+
+    assert phase0.data_ready(items, out, rows) is False
+    assert phase0.recorded_sha(out) is None
+
+    phase0.prepare_data(items, rows, workdir, _hf(workdir), say=say[0])
+
+    assert phase0.data_ready(items, out, rows) is True
+    assert phase0.recorded_sha(out) == json.loads(good)["data_sha256"]
+
+
+def test_a_restored_archive_with_an_unreadable_manifest_is_skipped(items, rows, tmp_path):
+    older, newer, older_sha, _ = _two_archives(items, rows, tmp_path)
+    broken = tmp_path / "broken.tar.gz"
+    with tarfile.open(newer) as source, tarfile.open(broken, "w:gz") as target:
+        for member in source.getmembers():
+            data = source.extractfile(member).read()
+            if member.name == MANIFEST_NAME:
+                data = data[:20]
+                member.size = len(data)
+            target.addfile(member, io.BytesIO(data))
+
+    assert _restore(items, rows, tmp_path / "r1", [broken, older]) == older_sha
+
+
+def test_a_rejected_data_set_is_set_aside_whole_under_a_fresh_name(tmp_path):
+    out = phase0.generated_dir(tmp_path)
+    (out / "partial").mkdir(parents=True)
+    (out / "partial" / "m.jsonl").write_text("x", encoding="utf-8")
+    (out / MANIFEST_NAME).write_text("{}", encoding="utf-8")
+
+    target = phase0.rejected_path(tmp_path)
+    phase0.set_aside(tmp_path, target)
+
+    assert target.parent == tmp_path and target.name.startswith(phase0.REJECTED_PREFIX)
+    assert (target / "partial" / "m.jsonl").is_file() and (target / MANIFEST_NAME).is_file()
+    assert not out.exists()
+
+    out.mkdir()
+    again = phase0.rejected_path(tmp_path)
+    assert again != target
+    phase0.set_aside(tmp_path, again)
+    assert target.is_dir() and again.is_dir()

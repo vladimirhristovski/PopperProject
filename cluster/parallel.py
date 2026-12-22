@@ -13,6 +13,7 @@ from cluster.dispatch import Dispatcher, part_id
 from cluster.memgate import MemoryGate
 from popper_upgrade.db import bundle as bundle_module
 from popper_upgrade.eval import learning as learning_module
+from popper_upgrade.eval.run_experiment import EXIT_SERVER_EXITED
 from popper_upgrade.serving import logs
 
 RUN_TIMEOUT_ENV = "POPPER_RUN_TIMEOUT_H"
@@ -259,7 +260,24 @@ def _evaluate_experiment(bundle):
     return ids[-1] if ids else None
 
 
-def _lost_run(bundle, root, finished):
+def _mark_outage(part_dir):
+    path = Path(part_dir) / bundle_module.RUNS
+    try:
+        rows = store.read_lines(path)
+    except UNREADABLE:
+        return
+    if not any(store.counts_as_attempt(row) for row in rows):
+        return
+    marked = [
+        {**row, "error": f"{store.OUTAGE_MESSAGE}: {row.get('error')}"} if store.counts_as_attempt(row) else row
+        for row in rows
+    ]
+    temp = path.with_name(path.name + ".tmp")
+    store.write_lines(temp, marked)
+    os.replace(temp, path)
+
+
+def _lost_run(bundle, root, finished, outage=False):
     if finished.timed_out:
         message = TIMEOUT_MESSAGE
     else:
@@ -268,6 +286,8 @@ def _lost_run(bundle, root, finished):
             f"the worker exited with code {finished.returncode} before recording a run; "
             f"log tail: {tail.decode('utf-8', errors='replace').strip()}"
         )
+        if outage:
+            message = f"{store.OUTAGE_MESSAGE}: {message}"
     store.record_failed_run(bundle, finished.key, message, _evaluate_experiment(bundle))
 
 
@@ -286,10 +306,13 @@ def build_parallel(
     dispatcher_options=None,
     data_dir=None,
 ):
-    bundle = Path(bundle)
+    bundle = Path(bundle).resolve()
     root = bundle / PARTS_DIR
     spec = (Path(job["dir"]) / job["spec"]).resolve()
+    probes = {}
     timeout_s = float(os.environ.get(RUN_TIMEOUT_ENV, DEFAULT_RUN_TIMEOUT_H)) * 3600
+    library = Path(library_path).resolve()
+    data_dir = None if data_dir is None else Path(data_dir).resolve()
 
     def command_for(key, part_dir, log_path):
         command = [
@@ -301,7 +324,7 @@ def build_parallel(
             "--model",
             model_row["name"],
             "--library",
-            str(Path(library_path).resolve()),
+            str(library),
             "--part-dir",
             str(Path(part_dir).resolve()),
             "--run-key",
@@ -319,17 +342,39 @@ def build_parallel(
         if tasks:
             command += ["--tasks", ",".join(tasks)]
         if data_dir is not None:
-            command += ["--data-dir", str(Path(data_dir).resolve())]
+            command += ["--data-dir", str(data_dir)]
         return command
+
+    def unfinished(finished):
+        if finished.returncode:
+            return True
+        try:
+            rows = store.merged_runs(finished.part_dir).values()
+        except UNREADABLE:
+            return True
+        return not rows or any(row.get("status") != "completed" for row in rows)
+
+    def server_gone(finished):
+        if finished.timed_out:
+            return False
+        if finished.returncode == EXIT_SERVER_EXITED:
+            return True
+        alive = probes.get("alive")
+        return alive is not None and unfinished(finished) and not alive()
 
     def on_finished(finished):
         failure = TIMEOUT_MESSAGE if finished.timed_out else None
         if failure is None and finished.returncode:
             failure = f"the worker exited with code {finished.returncode}"
+        outage = server_gone(finished)
+        if outage:
+            failure = store.OUTAGE_MESSAGE
+            _mark_outage(finished.part_dir)
         if not _settle(bundle, hf, root, finished.key, finished.part_dir, failure):
-            _lost_run(bundle, root, finished)
+            _lost_run(bundle, root, finished, outage)
 
     def parallel(pending, may_start, stop_requested, alive):
+        probes["alive"] = alive
         keys = [tuple(key) for key in pending]
         for key in keys:
             _recover(bundle, hf, root, key)

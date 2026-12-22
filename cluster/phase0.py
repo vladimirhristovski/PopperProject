@@ -10,11 +10,17 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from cluster import fetch
+from cluster import fetch, store
 from cluster.parallel import write_archive
 from popper_upgrade.answers.generate import generate_model, read_partial
 from popper_upgrade.answers.items import ANSWER_TABLES, ANSWERING_ROLE, REFERENCE_NAME, TABLES, item_key
-from popper_upgrade.answers.manifest import MANIFEST_NAME, manifest_matches, read_manifest, write_manifest
+from popper_upgrade.answers.manifest import (
+    MANIFEST_NAME,
+    manifest_matches,
+    read_manifest,
+    recorded_data_sha256,
+    write_manifest,
+)
 from popper_upgrade.answers.prompts import template_hash
 from popper_upgrade.answers.reference import write_reference
 from popper_upgrade.answers.tables import assemble
@@ -24,6 +30,7 @@ from popper_upgrade.serving import gpu
 from popper_upgrade.serving.vllm import LaunchError, plan_launch
 
 GENERATED_DIR = "generated"
+REJECTED_PREFIX = "generated.rejected-"
 DATA_ARCHIVE_PREFIX = "popper_data_"
 SUFFIX = ".tar.gz"
 LOCAL_HOST = "localhost"
@@ -76,8 +83,22 @@ def _say(line):
     print(line, file=sys.stderr, flush=True)
 
 
+def _manifest_ok(items, directory, rows):
+    try:
+        return manifest_matches(items, directory, models=manifest_models(rows))
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def recorded_sha(out_dir):
+    try:
+        return recorded_data_sha256(out_dir)
+    except (ValueError, OSError, AttributeError):
+        return None
+
+
 def data_ready(items, out_dir, rows):
-    return bool(rows) and manifest_matches(items, out_dir, models=manifest_models(rows))
+    return bool(rows) and _manifest_ok(items, out_dir, rows)
 
 
 def fingerprint(items, rows):
@@ -240,24 +261,73 @@ def _extract(archive, target):
             (Path(target) / name).write_bytes(member.read())
 
 
+def _recorded_shas(workdir):
+    try:
+        experiments = store.read_lines(Path(workdir) / store.BUNDLE_DIR / store.EXPERIMENTS)
+    except (OSError, ValueError):
+        return set()
+    return {sha for sha in ((row.get("spec") or {}).get("data_sha256") for row in experiments) if sha}
+
+
+def _manifest_time(archive):
+    try:
+        with tarfile.open(archive) as tar:
+            return tar.getmember(MANIFEST_NAME).mtime
+    except (OSError, KeyError, tarfile.TarError):
+        return 0
+
+
+def _usable(archive, items, rows, workdir):
+    with tempfile.TemporaryDirectory(dir=workdir) as scratch:
+        try:
+            _extract(archive, scratch)
+        except (OSError, ValueError, KeyError, tarfile.TarError):
+            return None
+        if not _manifest_ok(items, scratch, rows):
+            return None
+        return recorded_sha(scratch)
+
+
+def _install(archive, out_dir, workdir):
+    with tempfile.TemporaryDirectory(dir=workdir) as scratch:
+        _extract(archive, scratch)
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        for name in DATA_FILES:
+            shutil.copyfile(Path(scratch) / name, Path(out_dir) / name)
+
+
 def restore_data(items, out_dir, rows, hf, workdir):
     pulled = Path(workdir) / PULLED_DIR
+    recorded = _recorded_shas(workdir)
     try:
+        usable = []
         for archive in hf.pull_data(pulled):
-            with tempfile.TemporaryDirectory(dir=workdir) as scratch:
-                try:
-                    _extract(archive, scratch)
-                except (OSError, ValueError, KeyError, tarfile.TarError):
-                    continue
-                if not manifest_matches(items, scratch, models=manifest_models(rows)):
-                    continue
-                Path(out_dir).mkdir(parents=True, exist_ok=True)
-                for name in DATA_FILES:
-                    shutil.copyfile(Path(scratch) / name, Path(out_dir) / name)
-                return True
+            sha = _usable(archive, items, rows, workdir)
+            if sha is not None:
+                usable.append((sha in recorded, _manifest_time(archive), archive))
+        for _, _, archive in sorted(usable, key=lambda entry: entry[:2], reverse=True):
+            try:
+                _install(archive, out_dir, workdir)
+            except (OSError, ValueError, KeyError, tarfile.TarError):
+                continue
+            return True
     finally:
         shutil.rmtree(pulled, ignore_errors=True)
     return False
+
+
+def rejected_path(workdir):
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    target = Path(workdir) / f"{REJECTED_PREFIX}{stamp}"
+    number = 1
+    while target.exists():
+        number += 1
+        target = Path(workdir) / f"{REJECTED_PREFIX}{stamp}-{number}"
+    return target
+
+
+def set_aside(workdir, target):
+    generated_dir(workdir).rename(target)
 
 
 def _flush_data(hf, say):

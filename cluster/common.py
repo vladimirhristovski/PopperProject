@@ -31,6 +31,10 @@ class PermanentStop(ValueError):
     pass
 
 
+class RetryableStop(Exception):
+    pass
+
+
 class CappedSink(BundleSink):
     def completed_runs(self, experiment_id):
         return super().completed_runs(experiment_id) | store.exhausted_keys(self._dir)
@@ -196,6 +200,8 @@ def run_experiment_job(
     learning_stops=True,
     data_dir=None,
     on_stop=None,
+    on_retry=None,
+    on_server=None,
 ):
     try:
         _load_config()
@@ -247,14 +253,19 @@ def run_experiment_job(
             )
         except ServerExited as e:
             print(f"ERROR: {e}")
+            if on_server is not None:
+                on_server(str(e))
             return EXIT_SERVER_EXITED
-        except (LearningFailed, PermanentStop) as e:
+        except (LearningFailed, PermanentStop, RetryableStop) as e:
             print(f"ERROR: {e}")
-            if on_stop is not None:
-                on_stop(str(e))
+            handler = on_retry if isinstance(e, RetryableStop) else on_stop
+            if handler is not None:
+                handler(str(e))
             return 1
         except (ValueError, KeyError, ServingError) as e:
             print(f"ERROR: {e}")
+            if isinstance(e, ServingError) and on_server is not None:
+                on_server(str(e))
             return 1
         except Interrupted:
             pass
