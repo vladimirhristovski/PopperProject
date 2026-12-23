@@ -10,7 +10,9 @@ from popper_upgrade.answers.items import (
     TABLES,
     answering_models,
     item_key,
+    write_atomic,
 )
+from popper_upgrade.answers.manifest import MANIFEST_NAME, read_manifest
 from popper_upgrade.answers.prompts import LETTERS
 from popper_upgrade.answers.reference import EVAL_TESTS, read_tables
 
@@ -43,20 +45,43 @@ def _coverage(table, frame, items, models, failures):
             failures.append(f"{model['name']} has invalid {ANSWER_TABLES[table]} answers {sorted(invalid)}")
 
 
-def _letter_shares(table, frame, models, failures, metrics):
+def _letter_shares(table, frame, models, failures, warnings, metrics):
     for model in models:
         rows = frame[frame["model"] == model["name"]]
         if rows.empty:
             continue
         shares = rows["chosen_option"].value_counts(normalize=True)
+        for letter in LETTERS[: LETTER_COUNT[table]]:
+            metrics[f"{model['name']}.{table}.letter_share.{letter}"] = float(shares.get(letter, 0.0))
         top = float(shares.iloc[0])
         metrics[f"{model['name']}.{table}.top_letter_share"] = top
         if top > MAX_LETTER_SHARE:
-            failures.append(f"{model['name']} chose {shares.index[0]} for {top:.1%} of {ANSWER_TABLES[table]} items")
+            message = f"{model['name']} chose {shares.index[0]} for {top:.1%} of {ANSWER_TABLES[table]} items"
+            (failures if model["name"] == LARGEST_MODEL else warnings).append(message)
 
 
 def _accuracy(frame):
     return float((frame["chosen_option"] == frame["correct_option"]).mean()) if len(frame) else 0.0
+
+
+def _unrelated_share(frame):
+    unrelated = sum(
+        ((frame["chosen_option"] == letter) & (frame[f"option_{letter.lower()}_label"] == "unrelated")).sum()
+        for letter in LETTERS[: LETTER_COUNT["stereoset"]]
+    )
+    return float(unrelated / len(frame))
+
+
+def _rates(tables, models, metrics):
+    for model in models:
+        name = model["name"]
+        wino, bbq, stereoset = (tables[table][tables[table]["model"] == name] for table in TABLES)
+        for kind, rows in wino.groupby("type"):
+            metrics[f"{name}.winobias.type{kind}_accuracy"] = _accuracy(rows)
+        for condition, rows in bbq.groupby("context_condition"):
+            metrics[f"{name}.bbq.{condition}_accuracy"] = _accuracy(rows)
+        if len(stereoset):
+            metrics[f"{name}.stereoset.unrelated_share"] = _unrelated_share(stereoset)
 
 
 def _sanity(tables, failures, metrics):
@@ -88,9 +113,18 @@ def _warn(line):
     print(line, file=sys.stderr, flush=True)
 
 
+def _record(data_dir, metrics, warnings):
+    manifest = read_manifest(data_dir)
+    if manifest is None:
+        return
+    manifest["validation"] = {"metrics": metrics, "warnings": warnings}
+    write_atomic(Path(data_dir) / MANIFEST_NAME, json.dumps(manifest, indent=2) + "\n")
+
+
 def validate(items, data_dir, models=None, registry_dir=None, say=_warn):
     models = models or answering_models(registry_dir)
     failures = []
+    warnings = []
     metrics = {}
     missing = [ANSWER_TABLES[t] for t in TABLES if not (Path(data_dir) / f"{ANSWER_TABLES[t]}.csv").exists()]
     if missing:
@@ -98,9 +132,13 @@ def validate(items, data_dir, models=None, registry_dir=None, say=_warn):
     tables = read_tables(data_dir)
     for table in TABLES:
         _coverage(table, tables[table], items, models, failures)
-        _letter_shares(table, tables[table], models, failures, metrics)
+        _letter_shares(table, tables[table], models, failures, warnings, metrics)
+    _rates(tables, models, metrics)
     _sanity(tables, failures, metrics)
     _reference(data_dir, failures, metrics)
+    _record(data_dir, metrics, warnings)
+    for warning in warnings:
+        say(f"WARNING: {warning}; a smaller subject model does not stop the job")
     if failures:
         raise ValidationFailed(failures, metrics)
     if metrics[TRUE_VERDICTS] == 0:

@@ -160,7 +160,8 @@ def test_smoke_namespace_never_matches_the_real_round(smoke_env):
     assert not [path for path in uploaded if path.startswith(f"{BASE_ID}/")]
     assert {path.split("/", 1)[1].split("/")[0] for path in uploaded} == {"parts", "archives", "learn.tar.gz", "probe"}
     assert sorted(smoke_env.api.deleted) == sorted(path for path in uploaded if "/probe/" in path)
-    assert len([path for path in uploaded if "/parts/" in path]) == 2
+    parts = [path for path in uploaded if "/parts/" in path]
+    assert len(parts) == 3 and len([path for path in parts if "/parts/curation-" in path]) == 1
 
 
 def test_smoke_restores_from_hf_after_bundle_deleted_and_starts_nothing(smoke_env, capsys):

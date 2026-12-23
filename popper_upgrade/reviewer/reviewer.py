@@ -21,8 +21,8 @@ design acceptable."""
 
 
 class ReviewVerdict(BaseModel):
-    approved: bool = Field(description="whether the proposed test design is approved")
     reasoning: str = Field(description="reasoning behind the verdict, referencing the four criteria")
+    approved: bool = Field(description="whether the proposed test design is approved")
 
 
 class Reviewer:

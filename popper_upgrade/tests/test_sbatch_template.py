@@ -29,6 +29,7 @@ def test_template_has_required_directives_and_resubmit_guard():
         "#SBATCH --output=popper_%j.log",
         "#SBATCH --signal=B:TERM@900",
         "#SBATCH --open-mode=append",
+        "#SBATCH --no-requeue",
     ):
         assert line in text
     assert "--max-hours 22" in text and "POPPER_AUTO_RESUBMIT" in text

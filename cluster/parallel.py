@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import os
 import shutil
@@ -8,8 +9,9 @@ import tarfile
 import tempfile
 from pathlib import Path
 
+from cluster import parts as parts_module
 from cluster import store
-from cluster.dispatch import Dispatcher, part_id
+from cluster.dispatch import PART_ID_LENGTH, Dispatcher, part_id
 from cluster.memgate import MemoryGate
 from popper_upgrade.db import bundle as bundle_module
 from popper_upgrade.eval import learning as learning_module
@@ -105,6 +107,25 @@ def learn_archive(bundle, out_path):
                 tar.add(bundle / name, arcname=name)
 
     return write_archive(out_path, fill)
+
+
+def curation_archive(bundle):
+    bundle = Path(bundle)
+    rows = [row for row in store.read_lines(bundle / bundle_module.SKILL_DECISIONS) if parts_module.is_curation(row)]
+    if not rows:
+        return None
+    digest = hashlib.sha256("\n".join(sorted(row["id"] for row in rows)).encode("utf-8")).hexdigest()
+    stem = f"curation-{digest[:PART_ID_LENGTH]}"
+    out_path = bundle / PARTS_DIR / f"{stem}{SUFFIX}"
+    with tempfile.TemporaryDirectory(dir=bundle, prefix=".curation_") as scratch:
+        decisions = Path(scratch) / bundle_module.SKILL_DECISIONS
+        store.write_lines(decisions, rows)
+
+        def fill(tar):
+            tar.add(bundle / bundle_module.MANIFEST, arcname=f"{stem}/{bundle_module.MANIFEST}")
+            tar.add(decisions, arcname=f"{stem}/{bundle_module.SKILL_DECISIONS}")
+
+        return write_archive(out_path, fill)
 
 
 def _count(runs, status):
@@ -225,6 +246,7 @@ def _settle(bundle, hf, root, key, part_dir, failure):
     recorded = False
     try:
         if (part_dir / bundle_module.MANIFEST).is_file():
+            store.repair_tails(part_dir)
             runs = store.merged_runs(part_dir)
             recorded = bool(runs)
             running = [run_id for run_id, row in runs.items() if row.get("status") == "running"]
@@ -373,6 +395,11 @@ def build_parallel(
         if not _settle(bundle, hf, root, finished.key, finished.part_dir, failure):
             _lost_run(bundle, root, finished, outage)
 
+    def recover(keys):
+        for key in keys:
+            if (root / part_id(key)).exists():
+                _recover(bundle, hf, root, key)
+
     def parallel(pending, may_start, stop_requested, alive):
         probes["alive"] = alive
         keys = [tuple(key) for key in pending]
@@ -392,4 +419,5 @@ def build_parallel(
                 if (root / part_id(key)).exists():
                     _settle(bundle, hf, root, key, root / part_id(key), store.STALE_MESSAGE)
 
+    parallel.recover = recover
     return parallel

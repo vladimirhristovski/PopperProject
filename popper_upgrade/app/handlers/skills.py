@@ -8,7 +8,7 @@ from popper_upgrade.skills.curation import PRECEDENT_COUNT
 from popper_upgrade.skills.schema import Skill
 
 STATUSES = ("all", "approved", "rejected", "pending", "flagged")
-RETRIEVAL_MIN_SIMILARITY = 0.35
+RETRIEVAL_MIN_SIMILARITY = float("-inf")
 STATUS_FILTERS = {
     "all": {},
     "approved": {"approved": True},

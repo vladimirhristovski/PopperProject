@@ -1,4 +1,6 @@
 import argparse
+import contextlib
+import errno
 import hashlib
 import importlib.metadata
 import json
@@ -14,6 +16,11 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 from cluster import canary as canary_module
 from cluster import judge_canary, phase0, store
 from cluster import parts as parts_module
@@ -22,12 +29,20 @@ from cluster.budget import Budget, resolve_max_hours
 from cluster.common import Interrupted, _signals, load_baseline, run_experiment_job
 from cluster.discover import apply_hf_home, find_token
 from cluster.hfstore import AUTH, LEDGER, REQUIRE_HF_ENV, HfStore
-from cluster.parallel import PARTS_DIR, ArchiveError, build_parallel, learn_archive, restore, write_archive
+from cluster.parallel import (
+    PARTS_DIR,
+    ArchiveError,
+    build_parallel,
+    curation_archive,
+    learn_archive,
+    restore,
+    write_archive,
+)
 from cluster.resourcelog import RESOURCE_LOG, ResourceLog
 from cluster.resources import DEFAULT_WORKERS, plan_workers, render_sbatch
 from cluster.selftest import SelfTestFailed, parallel_probe
 from popper_upgrade.answers.generate import GenerationError
-from popper_upgrade.answers.items import load_items
+from popper_upgrade.answers.items import load_items, write_atomic
 from popper_upgrade.eval.report import report_from_bundle, write_report
 from popper_upgrade.eval.run_experiment import EXIT_SERVER_EXITED
 from popper_upgrade.models import ServingError
@@ -51,6 +66,9 @@ LEARN_ARCHIVE = "learn.tar.gz"
 DONE_MARKER = "done.marker"
 FAILED_MARKER = "failed.marker"
 BUNDLE_DIR = store.BUNDLE_DIR
+LOCK_FILE = ".job.lock"
+LOCK_POLL_S = 15.0
+LOCK_BUSY = (errno.EAGAIN, errno.EACCES)
 WORKER_LOG_TAIL_BYTES = 20 * 1024
 WORKER_LOGS_DIR = Path("logs") / "workers"
 SMOKE_TEST_EXAMPLES = 1
@@ -215,7 +233,7 @@ def build_manifest(base, job, runs, sif, exit_code, extra=None):
 
 @dataclass
 class Packed:
-    archive: Path
+    archive: Path | None
     runs: list
     part: int
     progress: dict
@@ -283,10 +301,13 @@ def pack_archive(bundle, workdir, job, sif, exit_code, budget):
     stage = scratch / stem
     try:
         runs, candidate_ids = parts_module.stage_part(bundle, stage, previous)
-        parts_module.stage_cumulative(bundle, scratch / "view")
-        write_report(report_from_bundle(scratch / "view"), stage)
+        shipped_runs = [row["id"] for row in store.read_lines(stage / store.RUNS)]
         progress = budget.progress()
         complete = bool(progress) and progress["total"] > 0 and progress["done"] >= progress["total"]
+        if previous and not runs and not complete:
+            return Packed(None, [], number, progress, complete)
+        parts_module.stage_cumulative(bundle, scratch / "view")
+        write_report(report_from_bundle(scratch / "view"), stage)
         manifest = json.loads((stage / parts_module.MANIFEST).read_text(encoding="utf-8"))
         abandoned = store.abandoned_runs(bundle)
         extra = {
@@ -308,7 +329,7 @@ def pack_archive(bundle, workdir, job, sif, exit_code, budget):
         "part": number,
         "name": archive.name,
         "created_at": store.now().isoformat(),
-        "runs": [run["id"] for run in runs],
+        "runs": shipped_runs,
         "candidates": candidate_ids,
     }
     parts_module.write_parts(workdir, [*previous, record])
@@ -453,7 +474,7 @@ def _clear_retries(workdir, *causes):
         return
     path = Path(workdir) / RETRIES_FILE
     if remaining:
-        path.write_text(json.dumps(remaining, indent=2), encoding="utf-8")
+        write_atomic(path, json.dumps(remaining, indent=2))
     else:
         path.unlink(missing_ok=True)
 
@@ -466,7 +487,7 @@ def _retry_or_fail(workdir, cause, reason):
         _mark_failed(workdir, f"{reason}; this stopped {count} submissions in a row")
         print(f"This stopped {count} submissions in a row, so no further automatic retry: {reason}.")
         return 1
-    (Path(workdir) / RETRIES_FILE).write_text(json.dumps({**counts, cause: count}, indent=2), encoding="utf-8")
+    write_atomic(Path(workdir) / RETRIES_FILE, json.dumps({**counts, cause: count}, indent=2))
     return 1
 
 
@@ -659,6 +680,9 @@ def _ship(hf, packed):
 def _ship_learning(hf, bundle, workdir):
     if hf.enabled:
         hf.enqueue("learn", "learn", learn_archive(bundle, Path(workdir) / LEARN_ARCHIVE))
+        decisions = curation_archive(bundle)
+        if decisions is not None:
+            hf.enqueue("parts", decisions.name.removesuffix(ARCHIVE_SUFFIX), decisions)
 
 
 def _parallel_for(job, bundle, workdir, plan, hf, replicates, per_task, upstream=None):
@@ -765,6 +789,20 @@ def _nothing_packed(job, workdir, bundle, budget, sif, code, hf):
     return code or 1
 
 
+def _nothing_new(job, workdir, bundle, budget, sif, code, hf):
+    print("No new run was recorded in this submission, so no new results file was written.")
+    if (workdir / FAILED_MARKER).exists():
+        try:
+            archive = pack_diagnostics(workdir, job, sif, code or 1, budget)
+        except ArchiveError as error:
+            _archive_failed(error, bundle)
+            return code or 1
+        _ship_diagnostics(hf, archive)
+        print(f"Please send this file to {OPERATOR}: {archive.resolve()}")
+    hf.flush(timeout=STOP_FLUSH_S)
+    return code or 1
+
+
 def _final_flush(workdir, bundle, hf, packed):
     hf.enqueue_backlog(bundle / PARTS_DIR)
     flushed = hf.flush(timeout=FINAL_FLUSH_S)
@@ -842,7 +880,7 @@ def _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, 
             hf.flush(timeout=INTERRUPT_FLUSH_S)
             return
         shipped["packed"] = packed
-        if packed is not None:
+        if packed is not None and packed.archive is not None:
             _ship(hf, packed)
         hf.flush(timeout=INTERRUPT_FLUSH_S)
 
@@ -878,17 +916,79 @@ def _execute(job, workdir, bundle, budget, sif, hf, plan, replicates, per_task, 
         except ArchiveError as error:
             _archive_failed(error, bundle)
             return _archive_outcome(workdir, bundle, before, code, bool(stops), server)
-        if packed is not None:
+        if packed is not None and packed.archive is not None:
             _ship(hf, packed)
-    attempted = not budget.exhausted if packed is None else bool(packed.runs) and not packed.complete
+    complete = packed is not None and packed.complete
+    attempted = not complete and (bool(packed and packed.runs) or not budget.exhausted)
     _record_outcome(workdir, bundle, before, attempted, bool(stops), code in INTERRUPT_CODES, server)
-    if packed is None:
-        return _nothing_packed(job, workdir, bundle, budget, sif, code, hf)
+    if packed is None or packed.archive is None:
+        nothing = _nothing_packed if packed is None else _nothing_new
+        return nothing(job, workdir, bundle, budget, sif, code, hf)
+    if complete and not stops and code not in INTERRUPT_CODES:
+        code = 0
     print("\n".join(finish_message(packed, code, budget, hf)))
     if code == 0:
         return _final_flush(workdir, bundle, hf, packed)
     hf.flush(timeout=STOP_FLUSH_S)
     return code
+
+
+def _wait_for_lock(handle, budget):
+    waiting = False
+    with _signals() as guard:
+        try:
+            guard.active = True
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return None, waiting
+                except OSError as error:
+                    if error.errno not in LOCK_BUSY:
+                        _log(f"WARNING: the work directory cannot be locked ({error}); continuing without a lock")
+                        return None, waiting
+                if not waiting:
+                    print("Another job is working in this directory; waiting for it to finish.", flush=True)
+                    waiting = True
+                if not budget.can_spend(0):
+                    print("The time limit was reached while waiting for the other job, so nothing was run.")
+                    return 1, waiting
+                time.sleep(LOCK_POLL_S)
+        except Interrupted:
+            print("Stopped while waiting for the other job; nothing was run.")
+            return 128 + guard.signum, waiting
+        finally:
+            guard.active = False
+
+
+def _settled_elsewhere(workdir):
+    if (workdir / DONE_MARKER).exists():
+        print("The other job finished every run, so there is nothing left to do.")
+        return 0
+    if (workdir / FAILED_MARKER).exists():
+        print(f"The other job wrote {FAILED_MARKER}; fix the cause, delete it and submit again.")
+        return 1
+    return None
+
+
+@contextlib.contextmanager
+def _work_lock(workdir, budget):
+    if fcntl is None:
+        yield None
+        return
+    with (workdir / LOCK_FILE).open("a") as handle:
+        try:
+            code, waited = _wait_for_lock(handle, budget)
+            yield _settled_elsewhere(workdir) if code is None and waited else code
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _crashed(workdir, error):
+    reason = f"the job crashed: {type(error).__name__}: {error}"
+    traceback.print_exception(error, file=sys.stderr)
+    print(f"ERROR: {reason}")
+    return _retry_or_fail(workdir, "crash", reason)
 
 
 def run_job(
@@ -913,10 +1013,24 @@ def run_job(
         return 2
     _apply_git_sha(job)
     workdir.mkdir(parents=True, exist_ok=True)
+    budget = Budget(workdir / BUNDLE_DIR, hours, clock, started)
+    with _work_lock(workdir, budget) as settled:
+        if settled is not None:
+            return settled
+        try:
+            return _run_locked(
+                job, workdir, budget, skip_preflight, workers, replicates, per_task, test_examples_limit
+            )
+        except Exception as error:
+            if (workdir / FAILED_MARKER).exists():
+                raise
+            return _crashed(workdir, error)
+
+
+def _run_locked(job, workdir, budget, skip_preflight, workers, replicates, per_task, test_examples_limit):
     bundle = workdir / BUNDLE_DIR
     apply_hf_home(job, workdir, log=_log)
     sif = _SifHash()
-    budget = Budget(bundle, hours, clock, started)
     blocked = _gate(job, workdir, skip_preflight, workers)
     if blocked is not None:
         if blocked not in INTERRUPT_CODES:
@@ -938,6 +1052,8 @@ def run_job(
     monitor = ResourceLog(workdir)
     monitor.start()
     try:
+        if bundle.exists():
+            store.repair_tails(bundle)
         restore(bundle, hf)
         if bundle.exists():
             store.close_stale_runs(bundle)

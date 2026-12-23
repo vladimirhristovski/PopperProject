@@ -118,7 +118,7 @@ def test_skill_agent_records_similarities():
     agent.go("H", "No Implemented Falsification Test Yet.", {})
 
     assert agent.last_retrieved == [("s1", 0.9), ("s2", 0.9)]
-    assert agent._source.queries == [("H", 2, {"s1", "s2"}, 0.35)]
+    assert agent._source.queries == [("H", 2, {"s1", "s2"}, float("-inf"))]
 
 
 def test_only_allowed_ids_injected():
@@ -141,13 +141,13 @@ def test_empty_allowed_ids_injects_nothing():
     assert real.calls[0][1] == "base"
 
 
-def test_below_threshold_not_injected():
-    store = _FakeStore([_skill("s1"), _skill("s2")], {"s1": 0.2, "s2": 0.5})
+def test_curated_skills_are_injected_however_low_their_similarity():
+    store = _FakeStore([_skill("s1"), _skill("s2")], {"s1": -0.2, "s2": 0.1})
     agent = SkillAugmentedProposalAgent(_FakeRealAgent(), store, {"s1", "s2"})
 
     agent.go("H", "base", {})
 
-    assert agent.last_retrieved == [("s2", 0.5)]
+    assert agent.last_retrieved == [("s1", -0.2), ("s2", 0.1)]
 
 
 def test_template_truncated_to_800():

@@ -9,7 +9,14 @@ from cluster import common
 from popper_upgrade.answers.items import default_generated_dir
 from popper_upgrade.db.bundle import BundleSink
 from popper_upgrade.db.snapshot import SnapshotSkillSource
-from popper_upgrade.eval.run_experiment import EXIT_SERVER_EXITED, _model_entry, run_single, server_responding
+from popper_upgrade.eval.run_experiment import (
+    EXIT_SERVER_EXITED,
+    _model_entry,
+    await_server,
+    run_single,
+    server_exit_watch,
+    server_responding,
+)
 from popper_upgrade.models import ServingError, attach_serving
 from popper_upgrade.skills.embedding import Embedder
 
@@ -63,6 +70,14 @@ def injected_fault(args, environ=None):
     return 1
 
 
+def _upstream_up(port):
+    def probe():
+        return server_responding(port)
+
+    probe.exited = server_exit_watch()
+    return await_server(probe)
+
+
 def _execute(args):
     code = injected_fault(args)
     if code is not None:
@@ -75,7 +90,7 @@ def _execute(args):
         sink = BundleSink(part_dir, source, peers=[part_dir.parent.parent])
         trajectories = part_dir / "trajectories"
         trajectories.mkdir(parents=True, exist_ok=True)
-        if not server_responding(args.upstream_port):
+        if not _upstream_up(args.upstream_port):
             print(f"error: the upstream server on port {args.upstream_port} is not responding", file=sys.stderr)
             return EXIT_SERVER_EXITED
         with attach_serving(model_row, args.upstream_port) as counter:

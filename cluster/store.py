@@ -1,10 +1,13 @@
 import json
+import os
 import statistics
+import sys
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
+from popper_upgrade.answers.items import write_atomic
 from popper_upgrade.db.rows import run_key
 
 RUNS = "runs.jsonl"
@@ -23,11 +26,47 @@ def now():
     return datetime.now(timezone.utc)
 
 
+def _parses(line):
+    try:
+        json.loads(line.decode("utf-8"))
+    except ValueError:
+        return False
+    return True
+
+
 def read_lines(path):
     path = Path(path)
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    lines = [line for line in path.read_bytes().split(b"\n") if line.strip()]
+    rows = []
+    for number, line in enumerate(lines, 1):
+        try:
+            rows.append(json.loads(line.decode("utf-8")))
+        except ValueError as error:
+            if number < len(lines):
+                raise ValueError(f"{path} is damaged at line {number}: {error}") from error
+            print(f"warning: ignored the damaged last line of {path}", file=sys.stderr)
+    return rows
+
+
+def repair_tails(directory):
+    for path in sorted(Path(directory).glob("*.jsonl")):
+        data = path.read_bytes()
+        body = data.rstrip()
+        if not body:
+            continue
+        start = body.rfind(b"\n") + 1
+        if not _parses(body[start:]):
+            fixed = data[:start]
+            print(f"warning: dropped the damaged last line of {path}", file=sys.stderr)
+        elif not data.endswith(b"\n"):
+            fixed = data + b"\n"
+        else:
+            continue
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_bytes(fixed)
+        os.replace(temp, path)
 
 
 def write_lines(path, rows):
@@ -184,4 +223,4 @@ def load_plan(bundle):
 
 def save_plan(bundle, plan):
     Path(bundle).mkdir(parents=True, exist_ok=True)
-    (Path(bundle) / PLAN).write_text(json.dumps(plan, indent=2), encoding="utf-8")
+    write_atomic(Path(bundle) / PLAN, json.dumps(plan, indent=2))

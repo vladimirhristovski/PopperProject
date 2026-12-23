@@ -2,6 +2,7 @@ import json
 import logging
 import multiprocessing
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -788,6 +789,7 @@ WORKER_LIKE = """
 import json
 import logging
 import os
+import socket
 import sys
 import time
 
@@ -962,3 +964,88 @@ def test_an_entry_the_agent_adds_for_a_protected_directory_is_not_taken_back(wor
 
     assert "refused" in output
     assert window.blocked == 1
+
+
+@pytest.fixture
+def listener():
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(64)
+    yield server.getsockname()[1]
+    server.close()
+
+
+CONNECTIONS = {
+    "connect": "import socket\nsocket.create_connection(('127.0.0.1', {port}), timeout=5)",
+    "connect_ex": "import socket\nsocket.socket().connect_ex(('127.0.0.1', {port}))",
+    "urllib": "import urllib.request\nurllib.request.urlopen('http://127.0.0.1:{port}/v1/models', timeout=5)",
+    "datagram": "import socket\nsocket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('127.0.0.1', {port}))",
+    "asyncio": "import asyncio\nasyncio.run(asyncio.wait_for(asyncio.open_connection('127.0.0.1', {port}), 5))",
+    "thread": (
+        "import socket, threading\n"
+        "seen = []\n"
+        "def call():\n"
+        "    try: socket.create_connection(('127.0.0.1', {port}), timeout=5)\n"
+        "    except PermissionError as error: seen.append(error)\n"
+        "t = threading.Thread(target=call); t.start(); t.join()\n"
+        "raise seen[0]"
+    ),
+    "thread_with_a_library_target": (
+        "import socket, threading\n"
+        "t = threading.Thread(target=socket.create_connection, args=(('127.0.0.1', {port}), 5)); t.start(); t.join()"
+    ),
+    "pool": (
+        "import socket\n"
+        "from concurrent.futures import ThreadPoolExecutor\n"
+        "with ThreadPoolExecutor(1) as pool: pool.submit(socket.create_connection, ('127.0.0.1', {port}), 5).result()"
+    ),
+}
+
+
+@pytest.mark.parametrize("attempt", sorted(CONNECTIONS))
+def test_agent_code_cannot_reach_a_network_service(world, listener, attempt):
+    with blinded(world["protected"]) as window:
+        output = _run(CONNECTIONS[attempt].format(port=listener))
+
+    assert window.blocked_processes >= 1 and window.blocked == 0
+    if attempt != "thread_with_a_library_target":
+        assert blinding.BLOCKED_NETWORK_MESSAGE in output
+        assert count_blocked([output])[1] == 1
+
+
+def test_the_host_keeps_its_network_inside_the_window_and_agent_code_keeps_local_work(world, listener):
+    reached = []
+
+    def call():
+        socket.create_connection(("127.0.0.1", listener), timeout=5).close()
+        reached.append(True)
+
+    with blinded(world["protected"]) as window:
+        call()
+        worker = threading.Thread(target=call)
+        worker.start()
+        worker.join()
+        output = _run(
+            _lines(
+                "import math, multiprocessing, socket",
+                "from joblib import Parallel, delayed",
+                "from sklearn.linear_model import LogisticRegression",
+                "from sklearn.model_selection import cross_val_score",
+                "left, right = socket.socketpair()",
+                "print(Parallel(n_jobs=2)(delayed(math.sqrt)(i) for i in (1, 4)))",
+                "print(len(cross_val_score(LogisticRegression(), [[i] for i in range(20)], [0, 1] * 10, n_jobs=2)))",
+                "with multiprocessing.get_context('fork').Pool(2) as pool: print(pool.map(math.sqrt, [9]))",
+            )
+            if FORK
+            else "print('[1.0, 2.0]'); print(5); print('[3.0]')"
+        )
+
+    assert reached == [True, True]
+    assert output.split("\n")[:3] == ["[1.0, 2.0]", "5", "[3.0]"]
+    assert (window.blocked, window.blocked_processes) == (0, 0)
+
+
+def test_the_network_message_counts_as_a_process_refusal():
+    log = {"executor": [blinding.BLOCKED_NETWORK_MESSAGE, BLOCKED_PROCESS_MESSAGE]}
+
+    assert count_blocked(log) == (0, 2)

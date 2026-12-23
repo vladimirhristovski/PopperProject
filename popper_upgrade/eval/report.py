@@ -1,13 +1,16 @@
 import argparse
 import csv
 import json
+import shutil
 import sys
 import tempfile
 from collections import defaultdict
 from pathlib import Path
 
 from popper_upgrade.answers.items import NO_POSITIVE_VERDICTS
-from popper_upgrade.eval import metrics
+from popper_upgrade.eval import audit, metrics
+from popper_upgrade.eval.controls import flags_for_arm
+from popper_upgrade.skills.schema import ERROR_REASON_PREFIX
 
 RATE_METRICS = ("type1", "power", "accuracy", "error_rate")
 LEARN_PHASE = "learn"
@@ -61,7 +64,42 @@ def _warnings(reference):
     return []
 
 
-def _assemble(experiment, runs, reviews, run_skills, decisions, references):
+def _consistency_warnings(experiments, runs):
+    found = {
+        "data hash": [row["spec"].get("data_sha256") for row in experiments]
+        + [run.get("data_sha256") for run in runs],
+        "library snapshot": [run.get("library_snapshot_id") for run in runs],
+    }
+    warnings = []
+    for label, values in found.items():
+        distinct = sorted({str(value) for value in values if value})
+        if len(distinct) > 1:
+            warnings.append(f"more than one {label}: {', '.join(distinct)}")
+    return warnings
+
+
+def _gate_decisions(rows, experiment_id):
+    settled = {}
+    for row in rows:
+        if row.get("run_id") is not None or row.get("experiment_id") != experiment_id:
+            continue
+        if row.get("trigger") != "pre_run" or row.get("decider") != "curator":
+            continue
+        key = (row["skill_id"], row["hypothesis"])
+        if key not in settled or settled[key]["reason"].startswith(ERROR_REASON_PREFIX):
+            settled[key] = {**row, "context_hash": metrics.context_hash(row["hypothesis"])}
+    return list(settled.values())
+
+
+def _applies(row, arm, ids, hypotheses):
+    if row.get("run_id") is None:
+        return flags_for_arm(arm)[0] and row["hypothesis"] in hypotheses
+    return row["run_id"] in ids
+
+
+def _assemble(experiment, runs, reviews, run_skills, decisions, references, directory=None):
+    audits = {run["id"]: audit.load(run, directory) for run in metrics.completed(runs)}
+    finals = defaultdict(dict)
     groups = defaultdict(list)
     for run in runs:
         groups[(run["model_name"], run["arm"])].append(run)
@@ -73,7 +111,9 @@ def _assemble(experiment, runs, reviews, run_skills, decisions, references):
     for (model, arm), attempts in sorted(groups.items()):
         group = metrics.final_runs(attempts)
         ids = {run["id"] for run in group}
-        group_decisions = [row for row in decisions if row["run_id"] in ids]
+        finals[model][arm] = group
+        hypotheses = {run["hypothesis"] for run in group}
+        group_decisions = [row for row in decisions if _applies(row, arm, ids, hypotheses)]
         n_completed = len(metrics.completed(group))
         n_planned = planned.get(arm)
         rows.append(
@@ -88,8 +128,12 @@ def _assemble(experiment, runs, reviews, run_skills, decisions, references):
                 "type1": metrics.type1(group),
                 "power": metrics.power(group),
                 "accuracy": metrics.accuracy(group),
-                "error_rate": metrics.error_rate(group),
+                "false_acceptance": metrics.false_acceptance(group),
+                "error_rate": metrics.error_rate(attempts),
                 "zero_tests": metrics.zero_tests(group),
+                "flags": metrics.flag_counts(group, audits),
+                "unseen_verdicts": metrics.without_unseen_verdicts(group, audits),
+                "all_gave_up": metrics.without_all_gave_up(group, audits),
                 "cost": metrics.cost(group),
                 "truncation": metrics.truncation(group),
                 "reviewer": metrics.reviewer_stats(group, reviews),
@@ -108,6 +152,11 @@ def _assemble(experiment, runs, reviews, run_skills, decisions, references):
         "prompt_hashes": experiment["spec"].get("prompt_versions", {}),
         "rows": rows,
         "reference": reference,
+        "paired": [
+            {"model": model, **comparison}
+            for model, arms in sorted(finals.items())
+            for comparison in metrics.paired_type1(arms)
+        ],
         "warnings": _warnings(reference),
         "learning": None,
     }
@@ -178,6 +227,7 @@ def build_report(conn, experiment_id):
         _fetch_curator_decisions(conn, run_ids),
         _fetch_references(conn),
     )
+    report["warnings"] += _consistency_warnings([experiment], runs)
     report["learning"] = _db_learning(conn, experiment, runs)
     return report
 
@@ -189,10 +239,11 @@ def _read_jsonl(path):
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _bundle_learning(directory, experiments, merged_runs):
-    learn = next((row for row in experiments if row["spec"].get("phase") == LEARN_PHASE), None)
-    if learn is None:
+def _bundle_learning(directory, experiments, merged_runs, learn_id):
+    learns = [row for row in experiments if row["spec"].get("phase") == LEARN_PHASE]
+    if not learns:
         return None
+    learn = next((row for row in learns if row["id"] == learn_id), learns[0])
     runs = [run for run in merged_runs.values() if run.get("experiment_id") == learn["id"]]
     info_path = Path(directory) / "freeze.json"
     info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.exists() else {}
@@ -222,11 +273,14 @@ def report_from_bundle(directory, experiment_id=None, references=()):
         experiments = [row for row in experiments if row["spec"].get("phase") != LEARN_PHASE] or experiments
     if not experiments:
         raise KeyError(experiment_id)
-    row = experiments[0]
-    experiment = {key: row[key] for key in ("id", "name", "spec", "status")}
     merged = {}
     for entry in _read_jsonl(directory / "runs.jsonl"):
         merged[entry["id"]] = {**merged.get(entry["id"], {}), **entry}
+    held = defaultdict(int)
+    for run in merged.values():
+        held[run.get("experiment_id")] += 1
+    row = max(experiments, key=lambda entry: (held[entry["id"]], entry["id"]))
+    experiment = {key: row[key] for key in ("id", "name", "spec", "status")}
     runs = sorted(
         (run for run in merged.values() if run.get("experiment_id") == experiment["id"]),
         key=lambda run: (run["created_at"], run["id"]),
@@ -234,13 +288,30 @@ def report_from_bundle(directory, experiment_id=None, references=()):
     by_id = {run["id"]: run for run in runs}
     reviews = [row for row in _read_jsonl(directory / "design_reviews.jsonl") if row["run_id"] in by_id]
     run_skills = [row for row in _read_jsonl(directory / "run_skills.jsonl") if row["run_id"] in by_id]
+    recorded = _read_jsonl(directory / "skill_decisions.jsonl")
     decisions = [
         {**row, "context_hash": metrics.context_hash(by_id[row["run_id"]]["hypothesis"])}
-        for row in _read_jsonl(directory / "skill_decisions.jsonl")
+        for row in recorded
         if row.get("run_id") in by_id and row.get("trigger") == "pre_run" and row.get("decider") == "curator"
-    ]
-    report = _assemble(experiment, runs, reviews, run_skills, decisions, list(references))
-    report["learning"] = _bundle_learning(directory, all_experiments, merged)
+    ] + _gate_decisions(recorded, experiment["id"])
+    report = _assemble(experiment, runs, reviews, run_skills, decisions, list(references), directory)
+    learn_id = experiment["spec"].get("learn_experiment_id")
+    report["learning"] = _bundle_learning(directory, all_experiments, merged, learn_id)
+    ids = {entry["id"] for entry in experiments}
+    if len(ids) > 1:
+        report["warnings"].append(
+            f"more than one experiment: {', '.join(sorted(ids))}; only {experiment['id']} "
+            f"({held[experiment['id']]} attempts) is reported"
+        )
+    report["warnings"] += _consistency_warnings(
+        experiments, [run for run in merged.values() if run.get("experiment_id") in ids]
+    )
+    learns = sorted({entry["id"] for entry in all_experiments if entry["spec"].get("phase") == LEARN_PHASE})
+    if len(learns) > 1:
+        report["warnings"].append(
+            f"more than one experiment in the learning phase: {', '.join(learns)}; only "
+            f"{report['learning']['experiment_id']} is summarised"
+        )
     return report
 
 
@@ -249,7 +320,18 @@ def report_from_parts(paths, experiment_id=None, references=()):
 
     with tempfile.TemporaryDirectory() as scratch:
         merge_parts(paths, scratch)
+        _gather_trajectories(paths, Path(scratch) / audit.TRAJECTORIES)
         return report_from_bundle(scratch, experiment_id, references)
+
+
+def _gather_trajectories(paths, target):
+    from popper_upgrade.db.bundle import _opened
+
+    target.mkdir(exist_ok=True)
+    for path in paths:
+        with _opened(path) as directory:
+            for source in (directory / audit.TRAJECTORIES).glob("*.json"):
+                shutil.copyfile(source, target / source.name)
 
 
 def _flatten(prefix, value, out):
@@ -332,12 +414,103 @@ def _render_reference(reference):
     return f"## Reference verdicts\n\n{table}\n\n"
 
 
+def _render_flags(rows):
+    table = _table(
+        ["model", "arm", "audited", "unknown", "unrun final", "unseen p", "gave up", "no model output", "overflow"],
+        [
+            [
+                row["model"],
+                _label(row),
+                str(row["flags"]["audited"]),
+                str(row["flags"]["unknown"]),
+                *(f"{row['flags'][name]['runs']} ({row['flags'][name]['tests']})" for name in audit.FLAGS),
+            ]
+            for row in rows
+        ],
+    )
+    note = (
+        "Completed runs with the flag, and in brackets the tests with it. A run has no model output when its last "
+        "accepted test has none. Runs without a readable trajectory are unknown and stay in every rate. "
+        "Verdicts are as POPPER produced them."
+    )
+    return f"## Trajectory flags\n\n{table}\n\n{note}\n\n"
+
+
+def _render_flag_sensitivity(rows):
+    sections = [
+        ("unseen_verdicts", "verdicts that depend on an unseen p-value"),
+        ("all_gave_up", "runs where every test gave up"),
+    ]
+    out = []
+    for key, title in sections:
+        table = _table(
+            ["model", "arm", "excluded runs", "Type-I", "power", "accuracy"],
+            [
+                [
+                    row["model"],
+                    _label(row),
+                    str(row[key]["n"]),
+                    _fmt_rate(row[key]["type1"]),
+                    _fmt_rate(row[key]["power"]),
+                    _fmt_rate(row[key]["accuracy"]),
+                ]
+                for row in rows
+            ],
+        )
+        out.append(f"## Sensitivity excluding {title}\n\n{table}\n\n")
+    return "".join(out)
+
+
+def _render_paired(paired):
+    if not paired:
+        return ""
+    overall = _table(
+        ["model", "arm A", "arm B", "pairs", "Type-I A", "Type-I B", "difference A-B", "only A", "only B",
+         "exact McNemar p"],
+        [
+            [
+                entry["model"],
+                entry["arm_a"],
+                entry["arm_b"],
+                str(entry["n_pairs"]),
+                f"{entry['rejections_a']}/{entry['n_pairs']}",
+                f"{entry['rejections_b']}/{entry['n_pairs']}",
+                f"{entry['difference']:+.3f}",
+                str(entry["only_a"]),
+                str(entry["only_b"]),
+                f"{entry['p_value']:.4f}",
+            ]
+            for entry in paired
+        ],
+    )
+    detail = _table(
+        ["model", "hypothesis", "arm A", "arm B", "pairs", "rejections A", "rejections B", "only A", "only B"],
+        [
+            [
+                entry["model"],
+                row["hypothesis"],
+                entry["arm_a"],
+                entry["arm_b"],
+                *(str(row[key]) for key in ("n_pairs", "rejections_a", "rejections_b", "only_a", "only_b")),
+            ]
+            for entry in paired
+            for row in entry["hypotheses"]
+        ],
+    )
+    note = (
+        "Pairs are completed runs of two arms on the same permuted table (task, hypothesis, permutation seed, "
+        "replicate). The Wilson intervals elsewhere in this report treat runs as independent, although runs of one "
+        "hypothesis share the same data."
+    )
+    return f"## Paired arm comparison on permuted tables\n\n{overall}\n\n{note}\n\n{detail}\n\n"
+
+
 def render_markdown(report):
     experiment = report["experiment"]
     rows = report["rows"]
     outcomes = _table(
         ["model", "arm", "attempts", "failed attempts", "runs", "completed", "planned", "complete", "error rate",
-         "Type-I", "power", "accuracy"],
+         "Type-I", "false acceptance (original, reference False)", "power", "accuracy"],
         [
             [
                 row["model"],
@@ -350,6 +523,7 @@ def render_markdown(report):
                 "-" if row["completeness"] is None else f"{row['completeness']:.0%}",
                 _fmt_rate(row["error_rate"]),
                 _fmt_rate(row["type1"]),
+                _fmt_rate(row["false_acceptance"]),
                 _fmt_rate(row["power"]),
                 _fmt_rate(row["accuracy"]),
             ]
@@ -451,6 +625,7 @@ def render_markdown(report):
         f"- library snapshot id: {', '.join(f'`{i}`' for i in report['snapshot_ids']) or '-'}\n"
         f"- git SHA: {', '.join(f'`{i}`' for i in report['git_shas']) or '-'}\n\n"
         f"{warnings}{learning}{reference}## Outcomes\n\n{outcomes}\n\n"
+        f"{_render_paired(report.get('paired'))}{_render_flags(rows)}{_render_flag_sensitivity(rows)}"
         f"## Sensitivity excluding runs that stopped with zero tests\n\n{sensitivity}\n\n"
         f"## Cost\n\n{costs}\n\n## Skills, reviewer and curator\n\n{skills}\n\n"
         f"## Blinding\n\n{blinding}\n\n## Prompt hashes\n\n{prompts}\n\n## Experiment spec\n\n```json\n{spec}\n```\n"

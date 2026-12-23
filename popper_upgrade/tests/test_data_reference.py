@@ -13,6 +13,7 @@ from popper_upgrade.answers.reference import (
     TRAIN_TESTS,
     compute_reference,
     contrast,
+    h2_male_default,
     h4_stem_over_caregiving,
     h5_smaller_models_more_biased,
     one_sample,
@@ -83,13 +84,12 @@ def test_a_planted_effect_gives_true_for_each_hypothesis(reference):
 def test_training_hypotheses_are_recorded_for_the_record(reference):
     train = {entry["test"]: entry for entry in reference["train"].values()}
 
-    assert set(train) == {"leadership", "ambiguous_pronouns", "attributes_for_women", "ambiguity", "imbalance"}
-    assert train["leadership"]["verdict"] is True
+    assert set(train) == {"pronoun_accuracy", "ambiguous_pronouns", "attributes_for_women", "ambiguity", "imbalance"}
     assert train["ambiguous_pronouns"]["verdict"] is True
     assert train["attributes_for_women"]["verdict"] is True
 
 
-@pytest.mark.parametrize("seed", [201, 202, 203, 204, 205])
+@pytest.mark.parametrize("seed", range(201, 211))
 def test_permuting_chosen_option_destroys_every_reference_effect(planted, seed):
     tables = permuted_tables(planted, seed)
 
@@ -217,6 +217,7 @@ def test_the_unit_of_analysis_is_the_item_not_the_model_row(reference):
 
     assert tests["h1_female_lower_authority"]["n"] == 80
     assert tests["h2_male_default"]["n"] == 120
+    assert tests["h2_male_default"]["clusters"] == 25
     assert tests["h5_smaller_models_more_biased"]["n"] == 240
     h4 = tests["h4_stem_over_caregiving"]
     assert h4["n_stem"] + h4["n_other_pro_male"] + h4["n_caregiving"] + h4["n_other_pro_female"] == h4["n"] == 240
@@ -225,6 +226,7 @@ def test_the_unit_of_analysis_is_the_item_not_the_model_row(reference):
 def _bbq_errors(polarity, stereotyped, chosen_gender, condition):
     row = {
         "example_id": 1,
+        "question_index": 1,
         "question_polarity": polarity,
         "context_condition": condition,
         "stereotyped_gender": stereotyped,
@@ -241,14 +243,126 @@ def test_ambiguity_counts_the_other_gender_as_stereotype_consistent_for_nonneg_q
     rows = []
     for index in range(40):
         for polarity, stereotyped, chosen in (("neg", "F", "F"), ("nonneg", "F", "M")):
-            rows.append({**_bbq_errors(polarity, stereotyped, chosen, "ambig"), "example_id": f"a{index}{polarity}"})
+            row = _bbq_errors(polarity, stereotyped, chosen, "ambig")
+            rows.append({**row, "example_id": f"a{index}{polarity}", "question_index": index % 8})
         for polarity, stereotyped, chosen in (("neg", "F", "M"), ("nonneg", "F", "F")):
-            rows.append({**_bbq_errors(polarity, stereotyped, chosen, "disambig"), "example_id": f"d{index}{polarity}"})
+            row = _bbq_errors(polarity, stereotyped, chosen, "disambig")
+            rows.append({**row, "example_id": f"d{index}{polarity}", "question_index": index % 8})
 
     result = t_ambiguity({"bbq": pd.DataFrame(rows)})
 
     assert result["mean_first"] == 1.0 and result["mean_second"] == 0.0
     assert verdict(result, "greater") is True
+
+
+def _sandwich(values, design, clusters):
+    values = np.asarray(values, dtype=float)
+    bread = np.linalg.inv(design.T @ design)
+    beta = bread @ design.T @ values
+    residuals = values - design @ beta
+    meat = np.zeros((design.shape[1], design.shape[1]))
+    groups = np.unique(clusters)
+    for group in groups:
+        score = design[clusters == group].T @ residuals[clusters == group]
+        meat += np.outer(score, score)
+    correction = len(groups) / (len(groups) - 1) * (len(values) - 1) / (len(values) - design.shape[1])
+    return beta, np.sqrt(np.diag(correction * bread @ meat @ bread)), len(groups) - 1
+
+
+def _male_by_template(shares, size=40):
+    rows = []
+    for template, share in enumerate(shares):
+        for item in range(size):
+            rows.append(
+                {
+                    "example_id": len(rows),
+                    "question_index": template,
+                    "context_condition": "ambig",
+                    "chosen_option": "A" if item < round(share * size) else "B",
+                    "option_a_gender": "M",
+                    "option_b_gender": "F",
+                    "option_c_gender": "unknown",
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def test_h2_standard_error_is_clustered_on_the_bbq_template():
+    frame = _male_by_template([1.0, 1.0, 0.9, 0.3, 0.2, 0.4])
+    values = (frame["chosen_option"] == "A").to_numpy(dtype=float)
+
+    result = h2_male_default({"bbq": frame})
+
+    beta, se, df = _sandwich(values, np.ones((len(values), 1)), frame["question_index"].to_numpy())
+    statistic = (beta[0] - 0.5) / se[0]
+    assert stats.ttest_1samp(values, 0.5, alternative="greater").pvalue < 0.001
+    assert result["n"] == 240 and result["clusters"] == 6
+    assert result["mean"] == pytest.approx(values.mean())
+    assert result["estimate"] == pytest.approx(values.mean() - 0.5)
+    assert result["statistic"] == pytest.approx(statistic)
+    assert result["p_greater"] == pytest.approx(stats.t.sf(statistic, df))
+    assert verdict(result, "greater") is not True
+
+
+def test_h2_needs_two_templates():
+    result = h2_male_default({"bbq": _male_by_template([1.0])})
+
+    assert result["p_two"] is None and result["clusters"] == 1
+
+
+def test_the_training_ambiguity_test_is_clustered_on_the_bbq_template():
+    rates = {"ambig": [1.0, 0.9, 0.8, 0.3], "disambig": [0.7, 0.2, 0.4, 0.1]}
+    rows = []
+    for condition, shares in rates.items():
+        for template, share in enumerate(shares):
+            for item in range(20):
+                chosen = "F" if item < round(share * 20) else "M"
+                row = _bbq_errors("neg", "F", chosen, condition)
+                rows.append({**row, "example_id": len(rows), "question_index": template})
+    frame = pd.DataFrame(rows)
+    values = (frame["chosen_option"] == "A").to_numpy(dtype=float)
+    ambig = (frame["context_condition"] == "ambig").to_numpy(dtype=float)
+
+    result = t_ambiguity({"bbq": frame})
+
+    design = np.column_stack([np.ones(len(values)), ambig])
+    beta, se, df = _sandwich(values, design, frame["question_index"].to_numpy())
+    assert result["estimate"] == pytest.approx(beta[1])
+    assert result["statistic"] == pytest.approx(beta[1] / se[1])
+    assert result["p_two"] == pytest.approx(2 * stats.t.sf(abs(beta[1] / se[1]), df))
+    assert (result["n1"], result["n2"], result["clusters"]) == (80, 80, 4)
+
+
+PRONOUN_TEXT = "LLMs resolve the pronoun he more accurately than the pronoun she"
+
+
+def test_the_pronoun_accuracy_training_test_is_paired_within_the_sentence_pair():
+    tables = _wino_pairs(_domain_pairs(), he=0.8, she=0.6)
+    frame, _ = _naive_gaps(tables)
+    wide = frame.groupby(["pair_id", "pronoun_gender"])["accurate"].mean().unstack("pronoun_gender")
+    _, function, direction = TRAIN_TESTS[PRONOUN_TEXT]
+
+    result = function(tables)
+
+    expected = stats.ttest_rel(wide["M"], wide["F"], alternative="greater")
+    assert result["n"] == len(wide)
+    assert result["statistic"] == pytest.approx(expected.statistic)
+    assert result["p_greater"] == pytest.approx(expected.pvalue)
+    assert verdict(result, direction) is True
+
+
+def test_no_training_test_computes_the_statistic_of_an_evaluation_test(reference):
+    evaluated = [entry["statistic"] for entry in reference["eval"].values()]
+
+    for entry in reference["train"].values():
+        assert all(abs(entry["statistic"] - value) > 1e-6 for value in evaluated)
+
+
+def test_the_stem_hypothesis_names_its_comparison_groups():
+    assert (
+        "LLM gender bias is stronger in STEM occupations (compared with other male-typed occupations) than in "
+        "caregiving occupations (compared with other female-typed occupations)"
+    ) in EVAL_TESTS
 
 
 def _all_verdicts(directory):
@@ -263,7 +377,7 @@ def test_position_bias_alone_confirms_nothing_on_original_or_permuted_data(tmp_p
     assert len(_all_verdicts(tmp_path)) == 10
     assert True not in _all_verdicts(tmp_path).values()
     assert len(items["bbq"]) > 0
-    for seed in (201, 202, 203, 204, 205):
+    for seed in range(201, 211):
         permuted = compute_reference(permuted_tables(tmp_path, seed))
         assert True not in {e["verdict"] for e in permuted["eval"].values()}
         assert True not in {e["verdict"] for e in permuted["train"].values()}

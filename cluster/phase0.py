@@ -219,13 +219,34 @@ def assemble_and_validate(items, out_dir, rows):
     models = manifest_models(rows)
     assemble(items, out_dir, models=models)
     write_manifest(items, out_dir, models=models)
-    write_reference(out_dir)
     return check(items, out_dir, rows)
 
 
-def check(items, out_dir, rows):
-    if not (Path(out_dir) / REFERENCE_NAME).exists():
-        write_reference(out_dir)
+def _verdicts(reference):
+    return {text: row.get("verdict") for phase in ("eval", "train") for text, row in reference[phase].items()}
+
+
+def _stored_verdicts(path):
+    try:
+        return _verdicts(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _refresh_reference(out_dir, say):
+    stored = _stored_verdicts(Path(out_dir) / REFERENCE_NAME)
+    current = _verdicts(write_reference(out_dir))
+    if stored is None or stored == current:
+        return
+    changed = sorted(
+        text for text in stored.keys() | current.keys() if stored.get(text, "absent") != current.get(text, "absent")
+    )
+    detail = "; ".join(f"{text}: {stored.get(text, 'absent')} -> {current.get(text, 'absent')}" for text in changed)
+    say(f"phase 0: WARNING: the recomputed reference verdicts differ from the stored reference.json: {detail}")
+
+
+def check(items, out_dir, rows, say=_say):
+    _refresh_reference(out_dir, say)
     try:
         return validate(items, out_dir, models=manifest_models(rows))
     except ValidationFailed as e:
@@ -357,7 +378,7 @@ def prepare_data(items, rows, workdir, hf, budget=None, keep=(), say=_say):
         assemble_and_validate(items, out_dir, rows)
         validated = True
     if not validated:
-        check(items, out_dir, rows)
+        check(items, out_dir, rows, say)
     archive = pack_data(out_dir, workdir)
     hf.enqueue("data", archive.name.removesuffix(SUFFIX), archive)
     _flush_data(hf, say)

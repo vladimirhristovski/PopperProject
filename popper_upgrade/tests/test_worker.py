@@ -176,6 +176,7 @@ def test_worker_main_writes_only_its_part_dir(tmp_path, worker_setup, sessions):
 
 def test_worker_main_exits_4_when_the_upstream_is_unreachable(tmp_path, worker_setup, sessions, monkeypatch):
     monkeypatch.setattr(worker, "server_responding", lambda port: False)
+    monkeypatch.setattr("popper_upgrade.eval.run_experiment.SERVER_PATIENCE_S", 0)
 
     assert worker.main(_argv(tmp_path)) == 4
     assert sessions == [] and worker_setup == []

@@ -12,7 +12,9 @@ def _format_skills_block(skills, max_template_chars):
 
 
 class SkillAugmentedProposalAgent:
-    def __init__(self, real_proposal_agent, source, allowed_ids=None, k=2, min_similarity=0.35, max_template_chars=800):
+    def __init__(
+        self, real_proposal_agent, source, allowed_ids=None, k=2, min_similarity=float("-inf"), max_template_chars=800
+    ):
         self._real = real_proposal_agent
         self._source = source
         self._allowed_ids = allowed_ids

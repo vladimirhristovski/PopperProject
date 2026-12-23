@@ -240,3 +240,7 @@ def test_skipped_skills_are_not_judged(monkeypatch):
     assert [d.skill_id for d in decisions] == ["s2"]
     assert len(chain.calls) == 1
     assert "applicability s1" in chain.calls[0]["input"]
+
+
+def test_guided_json_makes_the_curator_give_its_reason_first():
+    assert list(CuratorVerdict.model_json_schema()["properties"])[0] == "reason"

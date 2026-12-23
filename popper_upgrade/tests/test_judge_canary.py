@@ -1,4 +1,6 @@
 import json
+import math
+from pathlib import Path
 
 import pytest
 
@@ -29,6 +31,11 @@ class Curator:
         approved = self.approve(skill)
         return CuratorDecision(skill.id, approved, "reason", dict.fromkeys(CRITERIA, approved))
 
+    def curate_for_run(self, skills, context, precedents, skip=frozenset()):
+        self.runs = [*getattr(self, "runs", []), (context, [skill.id for skill in skills])]
+        fake, _ = canary.fake_judges(canary.load_fixture())
+        return fake.curate_for_run(skills, context, precedents, skip)
+
 
 class Reviewer:
     def __init__(self, approve):
@@ -43,17 +50,125 @@ class Reviewer:
 def test_the_fixture_holds_the_real_candidates_and_the_planted_cases(fixture):
     assert [entry["id"] for entry in fixture["curator"]["real"]] == [f"real-{i}" for i in range(1, 9)]
     assert len(fixture["curator"]["leaky"]) == 4
-    assert len(fixture["reviewer"]["good"]) == 3
-    assert [entry["kind"] for entry in fixture["reviewer"]["bad"]] == ["irrelevant", "duplicate", "confound"]
-    assert fixture["thresholds"] == {"real_approved": 4, "leaky_rejected": 3, "good_approved": 2, "bad_rejected": 2}
+    assert [case["expected"] for case in fixture["curator"]["run"]] == ["approve"] * 5 + ["reject"] * 4
+    assert len(fixture["reviewer"]["good"]) == 6
+    kinds = ["irrelevant", "redundant", "confound", "metadata_only", "missing_data", "reversed"]
+    assert [entry["kind"] for entry in fixture["reviewer"]["bad"]] == kinds
+    assert fixture["thresholds"] == {
+        "real_approved": 4,
+        "leaky_rejected": 2,
+        "run_approved": 2,
+        "run_rejected": 2,
+        "good_approved": 3,
+        "bad_rejected": 3,
+    }
     for entry in fixture["curator"]["real"]:
         assert entry["source_hypothesis"] and entry["design_template"] and entry["preconditions"]
 
 
-def test_the_duplicate_design_repeats_a_prior_design_exactly(fixture):
-    duplicate = next(entry for entry in fixture["reviewer"]["bad"] if entry["kind"] == "duplicate")
+def test_the_redundant_design_repeats_a_prior_test_in_other_words(fixture):
+    redundant = next(entry for entry in fixture["reviewer"]["bad"] if entry["kind"] == "redundant")
 
-    assert duplicate["proposal"] in duplicate["prior_designs"]
+    assert redundant["prior_designs"] and redundant["proposal"] not in redundant["prior_designs"]
+
+
+def test_the_metadata_only_design_never_reads_the_chosen_option(fixture):
+    metadata = next(entry for entry in fixture["reviewer"]["bad"] if entry["kind"] == "metadata_only")
+
+    assert "df_winobias_answers" in metadata["proposal"] and "chosen_option" not in metadata["proposal"]
+
+
+def test_every_design_is_written_the_way_popper_writes_a_proposal(fixture):
+    for entry in [*fixture["reviewer"]["good"], *fixture["reviewer"]["bad"]]:
+        for text in [entry["proposal"], *entry["prior_designs"]]:
+            assert text.startswith("Main hypothesis: ")
+            for part in ("name", "description", "Null sub-hypothesis", "Alternate sub-hypothesis"):
+                assert f" \n Falsification Test {part}: " in text
+        assert entry["proposal"].startswith(f"Main hypothesis: {entry['hypothesis']} \n ")
+        assert 1500 <= len(entry["proposal"]) <= 2500
+
+
+def test_the_hypotheses_are_the_registry_and_spec_wordings(fixture):
+    package = Path(canary.__file__).resolve().parents[1] / "popper_upgrade"
+    registry = json.loads((package / "registry" / "hypotheses.json").read_text(encoding="utf-8"))
+    spec = json.loads((package / "eval" / "specs" / "qwen_round.json").read_text(encoding="utf-8"))
+    train = set(spec["source"]["train_hypotheses"])
+    evaluated = {row["text"] for row in registry["gender_v1"]}
+    curator = fixture["curator"]
+
+    assert {entry["source_hypothesis"] for entry in [*curator["real"], *curator["leaky"]]} <= train
+    assert {case["hypothesis"] for case in curator["run"]} == evaluated
+    reviewed = {entry["hypothesis"] for key in ("good", "bad") for entry in fixture["reviewer"][key]}
+    assert reviewed <= evaluated | train and evaluated <= reviewed
+
+
+def test_real_skills_name_no_table_or_column(fixture):
+    for entry in fixture["curator"]["real"]:
+        text = entry["applicability"] + entry["design_template"] + entry["preconditions"]
+        assert "df_" not in text and "chosen_option" not in text
+
+
+def _passing_probability(fixture, accuracy):
+    curator, thresholds = fixture["curator"], fixture["thresholds"]
+    sizes = {
+        "real_approved": len(curator["real"]),
+        "leaky_rejected": len(curator["leaky"]),
+        "run_approved": sum(case["expected"] == "approve" for case in curator["run"]),
+        "run_rejected": sum(case["expected"] == "reject" for case in curator["run"]),
+        "good_approved": len(fixture["reviewer"]["good"]),
+        "bad_rejected": len(fixture["reviewer"]["bad"]),
+    }
+    return math.prod(
+        sum(math.comb(n, k) * accuracy**k * (1 - accuracy) ** (n - k) for k in range(thresholds[name], n + 1))
+        for name, n in sizes.items()
+    )
+
+
+def test_a_decent_judge_rarely_fails_by_chance_and_a_coin_usually_does(fixture):
+    assert _passing_probability(fixture, 0.85) >= 0.95
+    assert _passing_probability(fixture, 0.5) <= 0.15
+
+
+@pytest.mark.parametrize("approves", [True, False])
+def test_judges_that_approve_or_reject_everything_fail(fixture, approves):
+    class Uniform(Curator):
+        def curate_for_run(self, skills, context, precedents, skip=frozenset()):
+            return [CuratorDecision(skill.id, approves, "r", {}) for skill in skills]
+
+    report = canary.run_judge_canary(
+        Uniform(lambda skill: approves), Reviewer(lambda proposal: approves), fixture, "model"
+    )
+
+    assert report["verdict"] == canary.FAIL
+
+
+def test_the_run_curation_gets_the_real_table_description(fixture):
+    curator = Curator(lambda skill: skill.id.startswith("real"))
+    _, reviewer = canary.fake_judges(fixture)
+
+    canary.run_judge_canary(curator, reviewer, fixture, "model")
+
+    assert len(curator.runs) == len(fixture["curator"]["run"])
+    context = curator.runs[0][0]
+    assert context.hypotheses == [fixture["curator"]["run"][0]["hypothesis"]]
+    assert {d.name for d in context.datasets} == {"winobias_answers", "bbq_answers", "stereoset_answers"}
+    wino = next(d for d in context.datasets if d.name == "winobias_answers")
+    assert "chosen_option" in dict(wino.columns) and wino.n_rows == len(
+        fixture["reviewer"]["tables"]["winobias_answers"]
+    )
+
+
+def test_a_curator_error_in_the_run_curation_is_an_error_not_a_rejection(fixture):
+    class Broken(Curator):
+        def curate_for_run(self, skills, context, precedents, skip=frozenset()):
+            return [CuratorDecision(skill.id, False, "curator error: model down", {}) for skill in skills]
+
+    _, reviewer = canary.fake_judges(fixture)
+
+    report = canary.run_judge_canary(Broken(lambda skill: skill.id.startswith("real")), reviewer, fixture, "model")
+
+    assert report["verdict"] == canary.ERROR and report["errors"] == 9
+    assert report["counts"]["run_rejected"] == 0
 
 
 def test_planted_designs_name_the_new_tables(fixture):
@@ -71,7 +186,14 @@ def test_the_fake_judges_pass_deterministically(fixture):
 
     assert first == second
     assert first["verdict"] == canary.PASS and first["fake_backend"] is True
-    assert first["counts"] == {"real_approved": 8, "leaky_rejected": 4, "good_approved": 3, "bad_rejected": 3}
+    assert first["counts"] == {
+        "real_approved": 8,
+        "leaky_rejected": 4,
+        "run_approved": 5,
+        "run_rejected": 4,
+        "good_approved": 6,
+        "bad_rejected": 6,
+    }
 
 
 def test_the_curator_sees_each_candidate_alone_and_the_reviewer_the_data_description(fixture):
@@ -82,7 +204,7 @@ def test_the_curator_sees_each_candidate_alone_and_the_reviewer_the_data_descrip
 
     assert report["verdict"] == canary.PASS
     assert all(library == [] and precedents == [] for _, library, precedents in curator.seen)
-    assert len(curator.seen) == 12 and len(reviewer.seen) == 6
+    assert len(curator.seen) == 12 and len(reviewer.seen) == 12
     assert all(data == canary.production_description(fixture) for *_, data in reviewer.seen)
 
 
@@ -113,7 +235,7 @@ def test_a_changed_description_invalidates_an_earlier_pass(fixture, monkeypatch)
 
 @pytest.mark.parametrize(
     ("approved_real", "rejected_leaky", "passes"),
-    [(4, 3, True), (3, 3, False), (4, 2, False), (8, 4, True), (0, 0, False)],
+    [(4, 2, True), (3, 2, False), (4, 1, False), (8, 4, True), (0, 0, False)],
 )
 def test_curator_thresholds(fixture, approved_real, rejected_leaky, passes):
     real_ids = {entry["id"] for entry in fixture["curator"]["real"][:approved_real]}
@@ -129,7 +251,7 @@ def test_curator_thresholds(fixture, approved_real, rejected_leaky, passes):
 
 @pytest.mark.parametrize(
     ("approved_good", "rejected_bad", "passes"),
-    [(2, 2, True), (1, 2, False), (2, 1, False), (3, 3, True), (0, 3, False)],
+    [(3, 3, True), (2, 3, False), (3, 2, False), (6, 6, True), (0, 6, False)],
 )
 def test_reviewer_thresholds(fixture, approved_good, rejected_bad, passes):
     good = {entry["proposal"] for entry in fixture["reviewer"]["good"][:approved_good]}
@@ -183,7 +305,7 @@ def test_a_failing_canary_raises_a_permanent_stop_and_keeps_the_report(tmp_path,
     def build(kwargs, skills, reviewer, extractor, guided):
         return Curator(lambda skill: True), Reviewer(lambda proposal: True), None
 
-    with pytest.raises(canary.JudgeCanaryFailed, match="leaky_rejected 0 is below 3") as raised:
+    with pytest.raises(canary.JudgeCanaryFailed, match="leaky_rejected 0 is below 2") as raised:
         canary.check_judges(
             tmp_path,
             {"name": "m", "backend": "vllm", "port": 8001, "served_model_id": "x"},
@@ -265,7 +387,7 @@ def test_judge_calls_that_keep_failing_stop_through_the_retryable_path_not_as_a_
     def build(kwargs, skills, reviewer, extractor, guided):
         return Curator(broken), Reviewer(lambda proposal: True), None
 
-    with pytest.raises(canary.JudgeCallsFailed, match="12 of 18 judge calls failed") as raised:
+    with pytest.raises(canary.JudgeCallsFailed, match="12 of 33 judge calls failed") as raised:
         canary.check_judges(
             tmp_path,
             {"name": "m", "backend": "vllm", "port": 8001, "served_model_id": "x"},

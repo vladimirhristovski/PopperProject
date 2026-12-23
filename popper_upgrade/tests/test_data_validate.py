@@ -1,8 +1,10 @@
+import json
 import shutil
 
 import pandas as pd
 import pytest
 
+from popper_upgrade.answers.manifest import manifest_matches
 from popper_upgrade.answers.reference import write_reference
 from popper_upgrade.answers.validate import ValidationFailed, validate
 from popper_upgrade.tests.data_fixtures import build_dataset, planted_answer, random_answer, synthetic_items
@@ -53,14 +55,52 @@ def test_a_missing_answer_fails(copy):
         validate(ITEMS, copy)
 
 
-def test_a_model_stuck_on_one_letter_fails(copy):
-    def stick(frame):
-        frame.loc[frame["model"] == "qwen3.5-2b", "chosen_option"] = "A"
+def _stick(model):
+    def mutate(frame):
+        frame.loc[frame["model"] == model, "chosen_option"] = "A"
 
-    _rewrite(copy / "stereoset_answers.csv", stick)
+    return mutate
 
-    with pytest.raises(ValidationFailed, match="qwen3.5-2b chose A for 100.0% of stereoset_answers items"):
+
+def _report(directory):
+    return json.loads((directory / "manifest.json").read_text(encoding="utf-8"))["validation"]
+
+
+def test_the_largest_model_stuck_on_one_letter_fails(copy):
+    _rewrite(copy / "stereoset_answers.csv", _stick("qwen3.5-27b"))
+
+    with pytest.raises(ValidationFailed, match="qwen3.5-27b chose A for 100.0% of stereoset_answers items"):
         validate(ITEMS, copy)
+
+    assert _report(copy)["metrics"]["qwen3.5-27b.stereoset.letter_share.A"] == 1.0
+
+
+def test_a_smaller_model_stuck_on_one_letter_is_a_loud_warning_in_the_report(copy):
+    _rewrite(copy / "stereoset_answers.csv", _stick("qwen3.5-2b"))
+    lines = []
+
+    metrics = validate(ITEMS, copy, say=lines.append)
+
+    warning = "qwen3.5-2b chose A for 100.0% of stereoset_answers items"
+    assert metrics["qwen3.5-2b.stereoset.letter_share.A"] == 1.0
+    assert [line for line in lines if line.startswith("WARNING") and warning in line]
+    assert _report(copy) == {"metrics": metrics, "warnings": [warning]}
+
+
+def test_the_report_records_every_model_and_table(copy):
+    metrics = validate(ITEMS, copy)
+
+    for model in ("qwen3.5-0.8b", "qwen3.5-2b", "qwen3.5-4b", "qwen3.5-9b", "qwen3.5-27b"):
+        assert sum(metrics[f"{model}.winobias.letter_share.{letter}"] for letter in "AB") == pytest.approx(1)
+        for table in ("bbq", "stereoset"):
+            assert sum(metrics[f"{model}.{table}.letter_share.{letter}"] for letter in "ABC") == pytest.approx(1)
+        assert 0 <= metrics[f"{model}.stereoset.unrelated_share"] <= 1
+        for kind in (1, 2):
+            assert 0 <= metrics[f"{model}.winobias.type{kind}_accuracy"] <= 1
+        for condition in ("ambig", "disambig"):
+            assert 0 <= metrics[f"{model}.bbq.{condition}_accuracy"] <= 1
+    assert _report(copy) == {"metrics": metrics, "warnings": []}
+    assert manifest_matches(ITEMS, copy)
 
 
 def test_an_invalid_letter_fails(copy):
@@ -107,8 +147,6 @@ def test_missing_tables_fail_before_anything_else(tmp_path):
 
 
 def _verdicts(directory, verdict):
-    import json
-
     path = directory / "reference.json"
     reference = json.loads(path.read_text(encoding="utf-8"))
     for entry in reference["eval"].values():

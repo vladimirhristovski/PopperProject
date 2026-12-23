@@ -3,6 +3,8 @@ import shutil
 from pathlib import Path
 
 from cluster import store
+from popper_upgrade.answers.items import write_atomic
+from popper_upgrade.db.rows import run_key
 
 PARTS = "parts.json"
 EXPERIMENTS = "experiments.jsonl"
@@ -23,7 +25,7 @@ def read_parts(workdir):
 
 
 def write_parts(workdir, parts):
-    (Path(workdir) / PARTS).write_text(json.dumps(parts, indent=2), encoding="utf-8")
+    write_atomic(Path(workdir) / PARTS, json.dumps(parts, indent=2))
 
 
 def shipped_ids(parts, key):
@@ -35,14 +37,28 @@ def _copy_if_present(source, target):
         shutil.copyfile(source, target)
 
 
+def _copy_trajectories(bundle, target, run_ids):
+    (target / TRAJECTORIES).mkdir(exist_ok=True)
+    for run_id in run_ids:
+        _copy_if_present(bundle / TRAJECTORIES / f"{run_id}.json", target / TRAJECTORIES / f"{run_id}.json")
+
+
+def is_curation(decision):
+    return decision.get("run_id") is None and bool(decision.get("experiment_id"))
+
+
 def stage_part(bundle, stage, parts):
     bundle, stage = Path(bundle), Path(stage)
     stage.mkdir(parents=True, exist_ok=True)
     shipped_runs = shipped_ids(parts, "runs")
     runs = [run for run in store.final_runs(bundle) if run["id"] not in shipped_runs]
-    kept = {run["id"] for run in runs}
-    experiment_ids = {run.get("experiment_id") for run in runs}
-    store.write_lines(stage / store.RUNS, runs)
+    carried = {run_key(run) for run in runs}
+    attempts = [
+        row for row in store.merged_runs(bundle).values() if run_key(row) in carried and row["id"] not in shipped_runs
+    ]
+    kept = {row["id"] for row in attempts}
+    experiment_ids = {row.get("experiment_id") for row in attempts}
+    store.write_lines(stage / store.RUNS, attempts)
     store.write_lines(
         stage / EXPERIMENTS, [row for row in store.read_lines(bundle / EXPERIMENTS) if row["id"] in experiment_ids]
     )
@@ -54,7 +70,9 @@ def stage_part(bundle, stage, parts):
     decisions = [
         row
         for row in store.read_lines(bundle / DECISIONS)
-        if row.get("run_id") in kept or (row.get("run_id") is None and row.get("skill_id") in new_ids)
+        if row.get("run_id") in kept
+        or is_curation(row)
+        or (row.get("run_id") is None and row.get("skill_id") in new_ids)
     ]
     referenced = {row["skill_id"] for row in run_skills} | {row["skill_id"] for row in decisions}
     candidates = [row for row in all_candidates if row["id"] in new_ids | referenced]
@@ -64,18 +82,17 @@ def stage_part(bundle, stage, parts):
     store.write_lines(stage / CANDIDATES, candidates)
     for name in (MANIFEST, FREEZE_INFO, FROZEN_SNAPSHOT, REGISTRY):
         _copy_if_present(bundle / name, stage / name)
-    (stage / TRAJECTORIES).mkdir(exist_ok=True)
-    for run_id in kept:
-        _copy_if_present(bundle / TRAJECTORIES / f"{run_id}.json", stage / TRAJECTORIES / f"{run_id}.json")
+    _copy_trajectories(bundle, stage, kept)
     return runs, sorted(new_ids)
 
 
 def stage_cumulative(bundle, view):
     bundle, view = Path(bundle), Path(view)
     view.mkdir(parents=True, exist_ok=True)
-    runs = store.final_runs(bundle)
+    runs = list(store.merged_runs(bundle).values())
     kept = {run["id"] for run in runs}
     store.write_lines(view / store.RUNS, runs)
+    _copy_trajectories(bundle, view, kept)
     for name in (RUN_SKILLS, DESIGN_REVIEWS, DECISIONS):
         rows = [row for row in store.read_lines(bundle / name) if row.get("run_id") in kept | {None}]
         store.write_lines(view / name, rows)

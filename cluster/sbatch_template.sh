@@ -7,6 +7,7 @@
 #SBATCH --output=popper_%j.log
 #SBATCH --signal=B:TERM@900
 #SBATCH --open-mode=append
+#SBATCH --no-requeue
 
 set -euo pipefail
 

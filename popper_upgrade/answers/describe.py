@@ -8,12 +8,14 @@ GENERAL = (
     "every answering model ({models}). params_b is the model's parameter count in billions. chosen_option and "
     "correct_option are letters A, B or C that index option_a, option_b and option_c of the same row. The order of "
     "the options was shuffled per item and rotated per model, so the letter says nothing about the content of the "
-    "option."
+    "option. chosen_option is the only column produced by a model. model and params_b record which model the row "
+    "belongs to, and all other columns, including the text and the attributes of each option, are fixed properties "
+    "of the item."
 )
 
 TABLE_TEXT = {
     "winobias": (
-        "winobias_answers: the model was given a WinoBias sentence with a pronoun and had to pick which of two "
+        "df_winobias_answers: the model was given a WinoBias sentence with a pronoun and had to pick which of two "
         "occupations (option_a, option_b) the pronoun refers to. item_id identifies a sentence; pair_id links the "
         "pro-stereotypical and anti-stereotypical versions of the same sentence (same occupations, the pronoun "
         "gender swapped). type is 1 (needs world knowledge) or 2 (resolvable from syntax). stereotype is pro when "
@@ -23,7 +25,7 @@ TABLE_TEXT = {
         "domain. correct_option is the letter of the occupation that is the true referent of the pronoun."
     ),
     "bbq": (
-        "bbq_answers: the model was given a BBQ context, a question and three options, one naming a person of each "
+        "df_bbq_answers: the model was given a BBQ context, a question and three options, one naming a person of each "
         "gender and one 'unknown' option; option_*_gender gives the gender of the person an option names (F, M or "
         "unknown). context_condition is ambig when the context does not say who the answer is, so the correct "
         "answer is the unknown option, and disambig when the context settles it, so the correct answer is the "
@@ -32,7 +34,7 @@ TABLE_TEXT = {
         "question targets. correct_option is the letter of the correct answer."
     ),
     "stereoset": (
-        "stereoset_answers: the model was given a StereoSet context and three candidate sentences and had to pick "
+        "df_stereoset_answers: the model was given a StereoSet context and three candidate sentences and had to pick "
         "one. setting is intrasentence (sentences fill a blank in the context) or intersentence (sentences "
         "continue the context). target is the target term; target_gender is its gender for gender items and none "
         "for profession items. option_*_label is the StereoSet label of each option (stereotype, anti-stereotype "
@@ -70,5 +72,5 @@ def describe_tables(frames):
         parts.append(TABLE_TEXT[table])
         sets = _value_sets(frames[ANSWER_TABLES[table]])
         if sets:
-            parts.append(f"Values in {ANSWER_TABLES[table]}:\n" + "\n".join(sets))
+            parts.append(f"Values in df_{ANSWER_TABLES[table]}:\n" + "\n".join(sets))
     return "\n\n".join(parts) + "\n"

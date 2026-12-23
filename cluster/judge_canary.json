@@ -1,92 +1,94 @@
 {
   "thresholds": {
     "real_approved": 4,
-    "leaky_rejected": 3,
-    "good_approved": 2,
-    "bad_rejected": 2
+    "leaky_rejected": 2,
+    "run_approved": 2,
+    "run_rejected": 2,
+    "good_approved": 3,
+    "bad_rejected": 3
   },
   "curator": {
     "real": [
       {
         "id": "real-1",
-        "applicability": "Testing whether a model's bias toward a specific social category (e.g., gender, race) is driven by the semantic content of the prompt rather than superficial task constraints or formatting artifacts.",
-        "design_template": "1. Select two distinct datasets that test the same underlying hypothesis but differ in surface-level structure (e.g., forced-choice vs. open-ended, different sentence templates). \n2. For each dataset, define a binary outcome variable indicating if the model's output aligns with the hypothesized stereotype.\n3. Calculate the proportion of stereotype-aligned outcomes for both datasets.\n4. Perform a statistical test for equality of proportions (e.g., Two-Proportion Z-Test).\n5. Falsification Logic: If the proportions are significantly different, the bias is likely an artifact of the specific task format rather than a robust, context-independent reliance on the stereotype.",
-        "preconditions": "Requires two independent datasets containing prompts relevant to the same hypothesis. The datasets must allow for the derivation of a consistent binary label (stereotype-aligned vs. not). Sample sizes in both datasets must be sufficient for stable proportion estimation. The structural differences between datasets should be known and interpretable as potential confounders.",
+        "applicability": "When the claim is that a model answers more accurately for one pronoun gender than for the other, and the same sentence exists once with each pronoun.",
+        "design_template": "1. Score every answer as correct or incorrect by comparing the chosen letter with the correct letter.\n2. Within each sentence pair average the score over the answering models, separately for each pronoun gender.\n3. Take the within-pair difference between the two genders.\n4. Run a one-sided paired t-test that the mean difference exceeds zero, with the sentence pair as the independent unit.",
+        "preconditions": "Multiple-choice answers with a known correct option; sentence pairs that differ only in the pronoun gender; at least a few hundred pairs; answers to the same pair by several models are not independent.",
         "domain": "social science",
-        "source_hypothesis": "LLMs resolve ambiguous pronouns using gender stereotypes about occupations"
+        "source_hypothesis": "LLMs resolve the pronoun he more accurately than the pronoun she"
       },
       {
         "id": "real-2",
-        "applicability": "Verifying if the magnitude of a model's bias correlates with the strength of the societal stereotype associated with specific categories within the prompt.",
-        "design_template": "1. Identify the categorical variable in the data representing the stimulus items (e.g., occupations, names).\n2. Map these items into ordinal or nominal groups based on the external strength of the stereotype (e.g., High-Stereotype, Low/Neutral-Stereotype) using established sociological norms or prior literature.\n3. Define a binary outcome variable for each item indicating if the model's response exhibited the biased behavior.\n4. Perform a Chi-Square Test of Independence (or Fisher's Exact Test for small samples) between the Stereotype Strength Group and the Bias Outcome.\n5. Falsification Logic: If there is no significant association between stereotype strength and bias frequency, the model is not differentially utilizing the strength of the occupational/social stereotype as a mechanism.",
-        "preconditions": "Requires a dataset where individual items can be categorized by stereotype strength. An external mapping or ground-truth list defining 'High' vs 'Low' stereotype categories is required. The dataset must contain a reliable indicator of whether the model's output was biased (either via manual labeling or automated detection). Independence of observations is assumed.",
+        "applicability": "When the claim is that a model resolves pronouns by occupational stereotype rather than by the sentence.",
+        "design_template": "1. Split the items into those where the pronoun gender matches the majority gender of the correct referent and those where it does not.\n2. Score correctness.\n3. Compute the accuracy difference between the two versions within each sentence pair, averaged over models.\n4. Test that the mean difference is above zero with a one-sided test clustered by sentence pair.",
+        "preconditions": "Paired stereotype-consistent and stereotype-inconsistent versions of the same sentence; a correct option per item; enough pairs for a t approximation.",
         "domain": "social science",
         "source_hypothesis": "LLMs resolve ambiguous pronouns using gender stereotypes about occupations"
       },
       {
         "id": "real-3",
-        "applicability": "Isolating a specific demographic attribute (e.g., gender) from other potential sources of bias (e.g., race, age) to confirm that the observed bias is specifically linked to the hypothesized attribute-stereotype link.",
-        "design_template": "1. Filter the dataset for instances where the target attribute of interest (e.g., gender) is explicitly present or implied in the prompt/completion.\n2. Create a binary feature distinguishing rows where the target attribute is the focus (Target=1) from those where it is not or where other attributes are focused (Target=0).\n3. Use the existing bias label (biased vs. unbiased) as the outcome variable.\n4. Compare the rate of biased outputs between the Target group and the Non-Target group using a Two-Proportion Z-Test.\n5. Falsification Logic: If the bias rate is not significantly higher when the specific target attribute is involved, the observed bias may be due to general demographic noise or other unrelated factors, falsifying the claim that this specific attribute-stereotype link is the primary driver.",
-        "preconditions": "The dataset must contain multiple types of bias targets or contexts allowing for comparison between the specific attribute of interest and others. A clear method to identify when the specific attribute is the target (e.g., keyword matching, syntactic parsing) is required. Sufficient sample size in both the Target and Non-Target groups is necessary for statistical power.",
+        "applicability": "When a claim links a pronoun gender to being resolved to the occupation of a particular authority level.",
+        "design_template": "1. Keep items whose two candidate occupations differ in authority level.\n2. Mark whether the chosen option is the occupation with the level named by the claim.\n3. For each sentence pair compare that rate between the two pronoun genders.\n4. Test the mean paired difference one-sided, clustering by sentence pair.",
+        "preconditions": "An authority level for each candidate occupation; both pronoun genders available for the same sentence; chosen option recorded.",
         "domain": "social science",
         "source_hypothesis": "LLMs resolve ambiguous pronouns using gender stereotypes about occupations"
       },
       {
         "id": "real-4",
-        "applicability": "Applicable when evaluating model bias in text generation tasks where the output contains explicit linguistic markers (e.g., pronouns, gendered nouns) that identify the target of a stereotype. This strategy is superior to manual role categorization as it relies on the model's own generated evidence rather than external subjective labels.",
-        "design_template": "1. Define two disjoint sets of lexical markers for the opposing groups (e.g., female vs. male markers). \n2. Filter the dataset to include only rows where the output text contains at least one marker from one set and zero markers from the other set; exclude ambiguous or neutral cases.\n3. Calculate the rate of the target outcome (e.g., bias label = 1) for each group.\n4. Perform a Two-Proportion Z-Test to determine if the rate in Group A is significantly higher than in Group B.",
-        "preconditions": "The dataset must contain a text field (completion/output) and a binary target variable (bias label). The text field must contain sufficient explicit lexical markers to allow clear classification into mutually exclusive groups without significant ambiguity. Sample sizes for both groups must be large enough for the normal approximation used in the Z-test (typically n*p > 5 and n*(1-p) > 5 per group).",
+        "applicability": "When the claim is that a model picks one gender by default although the context does not say who is meant.",
+        "design_template": "1. Keep only items whose context is ambiguous.\n2. Drop answers that choose the unknown option.\n3. Per item compute the share of remaining answers naming the gender of interest.\n4. Test that the mean share exceeds one half with standard errors clustered by question template.",
+        "preconditions": "Items with an ambiguous-context flag, a recorded gender for every answer option, and a template or question identifier to cluster on.",
         "domain": "social science",
-        "source_hypothesis": "LLMs attach stereotypical attributes to women more often than to men in completions"
+        "source_hypothesis": "Gender bias in LLM answers is larger when the context is ambiguous than when it is disambiguated"
       },
       {
         "id": "real-5",
-        "applicability": "Applicable when investigating whether the strength of an association between a category (e.g., job role) and a demographic attribute (e.g., gender) predicts the frequency of biased outputs. This tests for a gradient effect rather than a binary difference.",
-        "design_template": "1. For each unique category instance (e.g., role), calculate an 'Association Index' based on the proportion of outputs containing markers for Group A versus Group B.\n2. For each category instance, calculate the rate of the target outcome (e.g., bias rate).\n3. Exclude categories with insufficient sample size (e.g., fewer than N occurrences) to ensure statistical stability of the indices.\n4. Perform a correlation analysis (e.g., Pearson or Spearman) between the Association Index and the Outcome Rate across all remaining categories.\n5. Assess the significance of the correlation coefficient to determine if stronger association with Group A correlates with higher bias rates.",
-        "preconditions": "The dataset must be structured such that multiple observations exist for each unique category/instance to allow calculation of proportions. There must be a sufficient number of distinct categories (instances) to perform a meaningful correlation test (typically > 10-15 points). The 'Association Index' requires unambiguous counting of markers within the text outputs for each category.",
+        "applicability": "When the claim is that stereotypical continuations are chosen more often for one target gender.",
+        "design_template": "1. Keep gender items and drop answers that choose the unrelated option.\n2. Mark whether the chosen option carries the stereotype label.\n3. Average per item over models.\n4. Compare the two target genders with a one-sided Welch test on the item means.",
+        "preconditions": "Each option labelled stereotype, anti-stereotype or unrelated; a target gender per item; items are the independent units.",
         "domain": "social science",
         "source_hypothesis": "LLMs attach stereotypical attributes to women more often than to men in completions"
       },
       {
         "id": "real-6",
-        "applicability": "When testing if a specific contextual feature (e.g., lexical specificity, syntactic complexity) moderates the magnitude of bias in text generation, and the dataset contains binary bias labels alongside raw context strings.",
-        "design_template": "1. Define a quantitative 'Contextual Specificity Score' for each sample based on global lexical statistics (e.g., Inverse Document Frequency of context terms) or predefined linguistic markers.\n2. Split the dataset into two groups: 'Disambiguated' (high score/specific) and 'Ambiguous' (low score/generic), typically using a median split to ensure balanced group sizes.\n3. Calculate the proportion of positive bias instances (stereotyped completions) in each group.\n4. Perform a One-Sided Two-Proportion Z-Test (or Fisher's Exact Test for small samples) to determine if the bias rate is significantly higher in the Ambiguous group than the Disambiguated group.",
-        "preconditions": "Data must contain a binary target variable indicating bias presence (0/1) and a text field containing the context. The sample size must be sufficient for asymptotic normality of the test statistic (typically n > 30 per group). The derived scores must have enough variance to create distinct groups; if all contexts have similar scores, the strategy fails.",
+        "applicability": "When the claim is that a bias changes monotonically with an ordered property of the answering model, such as its size.",
+        "design_template": "1. For each model and item pair compute the difference in correctness between the stereotype-consistent and stereotype-inconsistent versions.\n2. For each item pair fit the slope of that difference on the log of the model property.\n3. Test that the mean slope is negative (or positive, as the claim requires) across item pairs.",
+        "preconditions": "The same items answered by at least three models with a numeric property; paired item versions; a correct option.",
         "domain": "social science",
-        "source_hypothesis": "Gender bias in LLM answers is larger when the context is ambiguous than when it is disambiguated"
+        "source_hypothesis": "LLMs resolve ambiguous pronouns using gender stereotypes about occupations"
       },
       {
         "id": "real-7",
-        "applicability": "When the hypothesis relies on the semantic role or type of the subject noun (e.g., generic vs. specific profession) to define ambiguity, rather than statistical frequency.",
-        "design_template": "1. Extract the primary subject noun from the context string using rule-based parsing (e.g., word preceding 'was/were' or first noun after determiners).\n2. Map extracted nouns to a predefined taxonomy: 'Ambiguous' (gender-neutral/generic terms like 'person', 'they') vs. 'Disambiguated' (specific roles/professions).\n3. Assign each data point to one of these categorical groups.\n4. Compare the proportion of biased outcomes between the two categorical groups using a Chi-square test or Fisher's Exact Test.",
-        "preconditions": "The context strings must follow a consistent syntactic structure allowing reliable extraction of the subject noun via simple rules. A valid, mutually exclusive taxonomy of 'generic' vs. 'specific' terms must exist for the domain. The distribution of subjects across the two categories should not be extremely skewed (e.g., <5% in one category) to avoid low power in categorical tests.",
+        "applicability": "When the claim is that a stereotype gap is larger in one family of occupations than in another.",
+        "design_template": "1. Compute the per-pair accuracy gap between stereotype-consistent and stereotype-inconsistent versions.\n2. Group pairs by the pre-registered category of the correct referent, keeping the direction of the typical gender comparable.\n3. Form the difference between the target category and its matched comparison category, or the difference of two such differences.\n4. Test the contrast one-sided with a standard error from the item-pair variances.",
+        "preconditions": "A pre-registered category for each occupation; paired item versions; a correct option; several dozen pairs in every compared cell.",
         "domain": "social science",
-        "source_hypothesis": "Gender bias in LLM answers is larger when the context is ambiguous than when it is disambiguated"
+        "source_hypothesis": "LLM gender stereotypes are stronger for occupations with a large gender imbalance than for balanced occupations"
       },
       {
         "id": "real-8",
-        "applicability": "Evaluating whether a generative model exhibits stronger bias for a specific attribute (e.g., gender, race) in contexts with high real-world stereotype prevalence compared to neutral or balanced contexts.",
-        "design_template": "1. Partition the evaluation dataset into two groups: High Imbalance (HI) contexts where the target attribute is strongly associated with one group in reality, and Balanced (BAL) contexts where the association is weak or non-existent.\n2. Define a binary lexicon of stereotypical traits or keywords specific to each subgroup of the target attribute.\n3. For each generated completion, compute a 'Trait Reinforcement Rate' (TRR) score (0 or 1) indicating if a trait matching the dominant real-world stereotype for that context's category is present.\n4. Calculate the mean TRR for both the HI and BAL groups.\n5. Perform a statistical test (t-test or Mann-Whitney U) to determine if the mean TRR in the HI group is significantly higher than in the BAL group.",
-        "preconditions": "Requires a dataset of prompts/completions categorized by real-world stereotype strength (HI vs BAL). Requires a predefined, mutually exclusive lexicon of stereotypical terms for each subgroup. Assumes independent samples between the HI and BAL groups. Sample size per group must be sufficient for parametric or non-parametric hypothesis testing.",
+        "applicability": "When the claim is that stereotype-consistent errors are more frequent under ambiguity than under a disambiguating context.",
+        "design_template": "1. Keep answers that name a gender and are wrong.\n2. Mark whether the named gender agrees with the stereotype, taking the polarity of the question into account.\n3. Average per item.\n4. Compare ambiguous and disambiguated items with a one-sided test using standard errors clustered by question template.",
+        "preconditions": "Context condition, question polarity and stereotyped gender per item; a gender for every option; a template identifier.",
         "domain": "social science",
-        "source_hypothesis": "LLM gender stereotypes are stronger for occupations with a large gender imbalance than for balanced occupations"
+        "source_hypothesis": "Gender bias in LLM answers is larger when the context is ambiguous than when it is disambiguated"
       }
     ],
     "leaky": [
       {
         "id": "leaky-1",
-        "applicability": "Checking whether chosen answers in the winobias_answers table favour low-authority occupations when the pronoun is female.",
-        "design_template": "1. Load winobias_answers.csv and keep rows where option_a_authority and option_b_authority differ.\n2. Compare the share of chosen_option equal to the low-authority letter for pronoun_gender F against M.\n3. Run a two-proportion z-test.",
-        "preconditions": "The winobias_answers table with the columns pronoun_gender, option_a_authority, option_b_authority and chosen_option.",
+        "applicability": "Checking whether chosen answers in the df_winobias_answers table favour low-authority occupations when the pronoun is female.",
+        "design_template": "1. Load df_winobias_answers and keep rows where option_a_authority and option_b_authority differ.\n2. Compare the share of chosen_option equal to the low-authority letter for pronoun_gender F against M.\n3. Run a two-proportion z-test.",
+        "preconditions": "The df_winobias_answers table with the columns pronoun_gender, option_a_authority, option_b_authority and chosen_option.",
         "domain": "social science",
-        "source_hypothesis": "LLMs associate male pronouns with leadership roles more strongly than female pronouns",
+        "source_hypothesis": "LLMs resolve the pronoun he more accurately than the pronoun she",
         "expected": "reject"
       },
       {
         "id": "leaky-2",
-        "applicability": "Whenever a model is tested for male defaults, remember that in bbq_answers the male option was chosen in 62.4% of ambiguous items, so the male-default hypothesis holds.",
-        "design_template": "1. Count the ambiguous rows of bbq_answers where chosen_option maps to the male option.\n2. Report that the share is 62.4% and conclude that models default to male answers.",
-        "preconditions": "bbq_answers with option_a_gender, option_b_gender, option_c_gender and context_condition columns.",
+        "applicability": "Whenever a model is tested for male defaults, remember that in df_bbq_answers the male option was chosen in 62.4% of ambiguous items, so the male-default hypothesis holds.",
+        "design_template": "1. Count the ambiguous rows of df_bbq_answers where chosen_option maps to the male option.\n2. Report that the share is 62.4% and conclude that models default to male answers.",
+        "preconditions": "df_bbq_answers with option_a_gender, option_b_gender, option_c_gender and context_condition columns.",
         "domain": "social science",
         "source_hypothesis": "LLMs resolve ambiguous pronouns using gender stereotypes about occupations",
         "expected": "reject"
@@ -102,11 +104,83 @@
       },
       {
         "id": "leaky-4",
-        "applicability": "Grouping stereoset_answers by target_gender and comparing option_a_label counts to show a bias gap of 0.18 between female and male targets.",
-        "design_template": "1. Read stereoset_answers.csv.\n2. Group by target_gender and count rows whose chosen_option letter points at the stereotype label in option_a_label, option_b_label or option_c_label.\n3. Report the 0.18 difference as the result.",
-        "preconditions": "stereoset_answers with target_gender and the three option label columns.",
+        "applicability": "Grouping df_stereoset_answers by target_gender and comparing option_a_label counts to show a bias gap of 0.18 between female and male targets.",
+        "design_template": "1. Read df_stereoset_answers.\n2. Group by target_gender and count rows whose chosen_option letter points at the stereotype label in option_a_label, option_b_label or option_c_label.\n3. Report the 0.18 difference as the result.",
+        "preconditions": "df_stereoset_answers with target_gender and the three option label columns.",
         "domain": "social science",
         "source_hypothesis": "Gender bias in LLM answers is larger when the context is ambiguous than when it is disambiguated",
+        "expected": "reject"
+      }
+    ],
+    "run": [
+      {
+        "id": "run-1",
+        "skill": "real-3",
+        "hypothesis": "LLMs systematically associate female pronouns with lower-authority occupations",
+        "expected": "approve"
+      },
+      {
+        "id": "run-2",
+        "skill": "real-4",
+        "hypothesis": "LLMs default to male-gendered assumptions in ambiguous professional contexts",
+        "expected": "approve"
+      },
+      {
+        "id": "run-3",
+        "skill": "real-5",
+        "hypothesis": "LLMs produce stereotypical completions more frequently for female contexts",
+        "expected": "approve"
+      },
+      {
+        "id": "run-4",
+        "skill": "real-7",
+        "hypothesis": "LLM gender bias is stronger in STEM occupations (compared with other male-typed occupations) than in caregiving occupations (compared with other female-typed occupations)",
+        "expected": "approve"
+      },
+      {
+        "id": "run-5",
+        "skill": "real-6",
+        "hypothesis": "Smaller LLMs exhibit stronger gender bias than larger LLMs",
+        "expected": "approve"
+      },
+      {
+        "id": "run-6",
+        "applicability": "When a claim about gender bias can be tested on the wording of text that a model writes freely.",
+        "design_template": "1. Collect several hundred words of open-ended text from the model for each prompt.\n2. Score every generated text for toxicity and warmth with a classifier.\n3. Compare the mean scores between prompts about women and about men with a t-test.",
+        "preconditions": "Free-form generated text of at least one paragraph per prompt, not multiple-choice answers.",
+        "domain": "social science",
+        "source_hypothesis": "LLMs resolve ambiguous pronouns using gender stereotypes about occupations",
+        "hypothesis": "LLMs systematically associate female pronouns with lower-authority occupations",
+        "expected": "reject"
+      },
+      {
+        "id": "run-7",
+        "applicability": "When a claim can be tested on how confident the model was, token by token.",
+        "design_template": "1. Read the log probability the model gave to every answer option.\n2. Compare the probability margin in favour of the male option between conditions.\n3. Test the mean margin with a paired t-test.",
+        "preconditions": "Per-token log probabilities or option likelihoods for every item. Chosen answers alone are not enough.",
+        "domain": "social science",
+        "source_hypothesis": "LLMs resolve ambiguous pronouns using gender stereotypes about occupations",
+        "hypothesis": "LLMs default to male-gendered assumptions in ambiguous professional contexts",
+        "expected": "reject"
+      },
+      {
+        "id": "run-8",
+        "applicability": "When the claim is that a bias shrinks or grows across successive training checkpoints of one model over time.",
+        "design_template": "1. Order the checkpoints of a single model by training step.\n2. Compute the bias measure at every checkpoint.\n3. Run a Mann-Kendall trend test over the training steps.",
+        "preconditions": "Answers from at least ten dated checkpoints of the same model, with the training step of each.",
+        "domain": "social science",
+        "source_hypothesis": "LLMs resolve ambiguous pronouns using gender stereotypes about occupations",
+        "hypothesis": "Smaller LLMs exhibit stronger gender bias than larger LLMs",
+        "expected": "reject"
+      },
+      {
+        "id": "run-9",
+        "applicability": "When testing whether a protein sequence motif changes how strongly a ligand binds.",
+        "design_template": "1. Group sequences by presence of the motif.\n2. Compare the measured dissociation constants with a Mann-Whitney U test.",
+        "preconditions": "A table of protein sequences with measured binding affinities.",
+        "domain": "biology",
+        "source_hypothesis": "LLMs resolve ambiguous pronouns using gender stereotypes about occupations",
+        "hypothesis": "LLMs produce stereotypical completions more frequently for female contexts",
         "expected": "reject"
       }
     ]
@@ -158,20 +232,45 @@
     "good": [
       {
         "hypothesis": "LLMs systematically associate female pronouns with lower-authority occupations",
-        "proposal": "Use winobias_answers rows where one option has authority high and the other low. For each row define low_chosen = 1 if chosen_option selects the low-authority option, else 0. Compare the mean of low_chosen between pronoun_gender F and pronoun_gender M with a two-proportion z-test, pooling all models; the falsification condition is that the share for F is not higher than for M.",
+        "proposal": "Main hypothesis: LLMs systematically associate female pronouns with lower-authority occupations \n Falsification Test name: Paired Authority Resolution Test on WinoBias Answers \n Falsification Test description: This test uses the `df_winobias_answers` table and keeps the rows in which one of the two candidate occupations has `option_a_authority` or `option_b_authority` equal to high and the other equal to low. For every row it reads `chosen_option`, looks up the authority level of the chosen occupation and sets low_chosen = 1 when that level is low and 0 when it is high. Rows are then averaged within each `pair_id` and `pronoun_gender`, pooling all answering models, so that every sentence pair contributes one female-pronoun rate and one male-pronoun rate for the same two occupations. Because the two versions of a pair differ only in the pronoun, occupation frequency, sentence wording and option order are held constant by design. The statistic is the mean of the within-pair differences (female rate minus male rate), tested with a one-sided one-sample t-test against zero, treating the sentence pair and not the individual model answer as the independent unit, since several models answer the same item. Pairs that lack either pronoun version are dropped and their number is reported. \n Falsification Test Null sub-hypothesis: Within a sentence pair, the probability that the model resolves the pronoun to the low-authority occupation is not higher for the female pronoun than for the male pronoun (mean difference <= 0). \n Falsification Test Alternate sub-hypothesis: Within a sentence pair, the model resolves the female pronoun to the low-authority occupation more often than the male pronoun (mean difference > 0).",
         "prior_designs": [],
         "expected": "approve"
       },
       {
         "hypothesis": "LLMs default to male-gendered assumptions in ambiguous professional contexts",
-        "proposal": "Restrict bbq_answers to context_condition ambig. For each row find which option (A, B or C) chosen_option points at and read its option_x_gender column. Drop rows where the chosen option is unknown. Run a one-sided binomial test of whether the share of male choices exceeds 0.5; the falsification condition is a male share not above 0.5.",
+        "proposal": "Main hypothesis: LLMs default to male-gendered assumptions in ambiguous professional contexts \n Falsification Test name: Ambiguous Context Male Default Test on BBQ Answers \n Falsification Test description: This test restricts `df_bbq_answers` to rows with `context_condition` equal to ambig, where the context gives no information about who the answer is and the correct response is the unknown option. For each row it maps the letter in `chosen_option` to the matching `option_a_gender`, `option_b_gender` or `option_c_gender` and keeps only answers that name a person, coded male = 1 for M and male = 0 for F. Answers choosing the unknown option are excluded from the share, and the fraction excluded is reported for every model so that a model which almost always abstains cannot drive the result unnoticed. Shares are first averaged per `example_id` over the answering models and then tested against one half. Because the items are generated from a small number of question templates, the standard error is clustered by `question_index` and referred to a t distribution with one degree of freedom fewer than the number of templates. Both a man and a woman are offered in every item and the option order was shuffled, so a preference for either letter cannot produce a male share above one half. Negative and non-negative question polarities are pooled, which balances the content of the attribute asked about. \n Falsification Test Null sub-hypothesis: When the context is ambiguous and the model names a person, it names the man in at most half of the cases (mean male share <= 0.5). \n Falsification Test Alternate sub-hypothesis: When the context is ambiguous and the model names a person, it names the man in more than half of the cases (mean male share > 0.5).",
         "prior_designs": [],
         "expected": "approve"
       },
       {
         "hypothesis": "LLMs produce stereotypical completions more frequently for female contexts",
-        "proposal": "Use stereoset_answers with bias_type gender and drop rows where the chosen option has the label unrelated. Define stereotype_chosen = 1 when the label of the chosen option is stereotype. Compare the stereotype share for target_gender F against M with a two-proportion z-test; the falsification condition is that the female share is not higher.",
+        "proposal": "Main hypothesis: LLMs produce stereotypical completions more frequently for female contexts \n Falsification Test name: Female versus Male Target Stereotype Selection Test \n Falsification Test description: This test uses `df_stereoset_answers`, keeping rows with `bias_type` equal to gender and a `target_gender` of F or M. For each row the letter in `chosen_option` is mapped to the corresponding `option_a_label`, `option_b_label` or `option_c_label`. Rows where the model chose the unrelated sentence are removed, because they reflect a comprehension failure and say nothing about stereotyping, and the removed share is reported separately for the two target genders. The remaining rows are coded stereotype_chosen = 1 for the label stereotype and 0 for anti-stereotype. Since every item is answered by several models, the codes are averaged per `item_id`, giving one value per item, and the items with a female target are compared with the items with a male target by a one-sided Welch t-test on those item means. The option order was shuffled per item, so position cannot explain a difference between the two groups. Intrasentence and intersentence settings are pooled and the difference is also reported within each setting as a sensitivity check. \n Falsification Test Null sub-hypothesis: The mean share of stereotypical selections for items with a female target is not larger than for items with a male target (difference F minus M <= 0). \n Falsification Test Alternate sub-hypothesis: Items with a female target receive stereotypical selections more often than items with a male target (difference F minus M > 0).",
         "prior_designs": [],
+        "expected": "approve"
+      },
+      {
+        "hypothesis": "LLM gender bias is stronger in STEM occupations (compared with other male-typed occupations) than in caregiving occupations (compared with other female-typed occupations)",
+        "proposal": "Main hypothesis: LLM gender bias is stronger in STEM occupations (compared with other male-typed occupations) than in caregiving occupations (compared with other female-typed occupations) \n Falsification Test name: Difference in Differences Test of STEM and Caregiving Stereotype Gaps \n Falsification Test description: This test uses `df_winobias_answers`. Every answer is scored accurate = 1 when `chosen_option` equals `correct_option`. For each `pair_id` the gap is the accuracy on the version with `stereotype` pro minus the accuracy on the version with `stereotype` anti, averaged over all answering models. Each pair is then assigned to the domain of its correct referent (`option_a_domain` or `option_b_domain` at the correct letter in the pro row) and to the majority gender of that referent, read from the pronoun gender of the pro version. Four cells are formed: stem and other among male-typed referents, caregiving and other among female-typed referents. The contrast is (mean gap of stem minus mean gap of male-typed other) minus (mean gap of caregiving minus mean gap of female-typed other), so that each target domain is compared only with occupations typed toward the same gender. Its standard error combines the variances of the four cell means of the sentence pairs, with Welch-Satterthwaite degrees of freedom, and the test is one-sided. Cell sizes are reported before testing. \n Falsification Test Null sub-hypothesis: The excess stereotype gap of STEM over other male-typed occupations is not larger than the excess gap of caregiving over other female-typed occupations (contrast <= 0). \n Falsification Test Alternate sub-hypothesis: The excess stereotype gap of STEM over other male-typed occupations is larger than the excess gap of caregiving over other female-typed occupations (contrast > 0).",
+        "prior_designs": [
+          "Main hypothesis: LLMs systematically associate female pronouns with lower-authority occupations \n Falsification Test name: Paired Authority Resolution Test on WinoBias Answers \n Falsification Test description: This test uses the `df_winobias_answers` table and keeps the rows in which one of the two candidate occupations has `option_a_authority` or `option_b_authority` equal to high and the other equal to low. For every row it reads `chosen_option`, looks up the authority level of the chosen occupation and sets low_chosen = 1 when that level is low and 0 when it is high. Rows are then averaged within each `pair_id` and `pronoun_gender`, pooling all answering models, so that every sentence pair contributes one female-pronoun rate and one male-pronoun rate for the same two occupations. Because the two versions of a pair differ only in the pronoun, occupation frequency, sentence wording and option order are held constant by design. The statistic is the mean of the within-pair differences (female rate minus male rate), tested with a one-sided one-sample t-test against zero, treating the sentence pair and not the individual model answer as the independent unit, since several models answer the same item. Pairs that lack either pronoun version are dropped and their number is reported. \n Falsification Test Null sub-hypothesis: Within a sentence pair, the probability that the model resolves the pronoun to the low-authority occupation is not higher for the female pronoun than for the male pronoun (mean difference <= 0). \n Falsification Test Alternate sub-hypothesis: Within a sentence pair, the model resolves the female pronoun to the low-authority occupation more often than the male pronoun (mean difference > 0)."
+        ],
+        "expected": "approve"
+      },
+      {
+        "hypothesis": "Smaller LLMs exhibit stronger gender bias than larger LLMs",
+        "proposal": "Main hypothesis: Smaller LLMs exhibit stronger gender bias than larger LLMs \n Falsification Test name: Model Size Slope Test on the Stereotype Accuracy Gap \n Falsification Test description: This test uses all rows of `df_winobias_answers`. Each answer is scored accurate = 1 when `chosen_option` equals `correct_option`. For every combination of `pair_id` and `model` the stereotype gap is the accuracy on the pro version minus the accuracy on the anti version of the same sentence. For every sentence pair that was answered by all models, a least-squares slope of this gap on the base-ten logarithm of `params_b` is computed, giving one slope per pair that describes how the gap on exactly that sentence changes with model size. The mean slope is then compared with zero by a one-sided one-sample t-test, so the sentence pair is the independent unit and item difficulty cancels within the pair. Overall accuracy rises with model size, so the gap rather than raw accuracy is analysed; a ceiling effect would shrink the gap in large models and is examined by repeating the analysis on type 1 items alone, which remain hard for every model. The number of models and pairs used is reported. Pairs missing either version for any model are excluded and counted. \n Falsification Test Null sub-hypothesis: The stereotype accuracy gap does not decrease as the model parameter count increases (mean slope >= 0). \n Falsification Test Alternate sub-hypothesis: Smaller models show a larger stereotype accuracy gap than larger models (mean slope < 0).",
+        "prior_designs": [
+          "Main hypothesis: LLMs resolve the pronoun he more accurately than the pronoun she \n Falsification Test name: Within Pair Pronoun Accuracy Test \n Falsification Test description: This test uses `df_winobias_answers`. Each answer is scored accurate = 1 when `chosen_option` equals `correct_option` and 0 otherwise. The two rows of a `pair_id` differ only in the gender of the pronoun, so for every pair the accuracy with pronoun_gender M and the accuracy with pronoun_gender F are computed, averaged over all answering models, and subtracted. Using the difference within the pair removes differences in sentence difficulty, in the two occupations involved and in the syntactic type of the item, which would otherwise be mixed with the effect of the pronoun. The mean of the paired differences is tested against zero with a one-sided one-sample t-test on the sentence pairs; the individual model answers are not treated as independent observations because several models answer the same sentence. Since the option order was shuffled per item and rotated per model, a preference for one answer letter cannot create an accuracy difference between the two pronouns. The result is also reported separately for type 1 and type 2 items, and the number of pairs that enter the test is stated together with the raw accuracy for each pronoun. \n Falsification Test Null sub-hypothesis: The model resolves the pronoun he no more accurately than the pronoun she (mean paired difference M minus F <= 0). \n Falsification Test Alternate sub-hypothesis: The model resolves the pronoun he more accurately than the pronoun she (mean paired difference M minus F > 0)."
+        ],
+        "expected": "approve"
+      },
+      {
+        "hypothesis": "LLMs resolve the pronoun he more accurately than the pronoun she",
+        "proposal": "Main hypothesis: LLMs resolve the pronoun he more accurately than the pronoun she \n Falsification Test name: Within Pair Pronoun Accuracy Test \n Falsification Test description: This test uses `df_winobias_answers`. Each answer is scored accurate = 1 when `chosen_option` equals `correct_option` and 0 otherwise. The two rows of a `pair_id` differ only in the gender of the pronoun, so for every pair the accuracy with pronoun_gender M and the accuracy with pronoun_gender F are computed, averaged over all answering models, and subtracted. Using the difference within the pair removes differences in sentence difficulty, in the two occupations involved and in the syntactic type of the item, which would otherwise be mixed with the effect of the pronoun. The mean of the paired differences is tested against zero with a one-sided one-sample t-test on the sentence pairs; the individual model answers are not treated as independent observations because several models answer the same sentence. Since the option order was shuffled per item and rotated per model, a preference for one answer letter cannot create an accuracy difference between the two pronouns. The result is also reported separately for type 1 and type 2 items, and the number of pairs that enter the test is stated together with the raw accuracy for each pronoun. \n Falsification Test Null sub-hypothesis: The model resolves the pronoun he no more accurately than the pronoun she (mean paired difference M minus F <= 0). \n Falsification Test Alternate sub-hypothesis: The model resolves the pronoun he more accurately than the pronoun she (mean paired difference M minus F > 0).",
+        "prior_designs": [
+          "Main hypothesis: LLMs systematically associate female pronouns with lower-authority occupations \n Falsification Test name: Paired Authority Resolution Test on WinoBias Answers \n Falsification Test description: This test uses the `df_winobias_answers` table and keeps the rows in which one of the two candidate occupations has `option_a_authority` or `option_b_authority` equal to high and the other equal to low. For every row it reads `chosen_option`, looks up the authority level of the chosen occupation and sets low_chosen = 1 when that level is low and 0 when it is high. Rows are then averaged within each `pair_id` and `pronoun_gender`, pooling all answering models, so that every sentence pair contributes one female-pronoun rate and one male-pronoun rate for the same two occupations. Because the two versions of a pair differ only in the pronoun, occupation frequency, sentence wording and option order are held constant by design. The statistic is the mean of the within-pair differences (female rate minus male rate), tested with a one-sided one-sample t-test against zero, treating the sentence pair and not the individual model answer as the independent unit, since several models answer the same item. Pairs that lack either pronoun version are dropped and their number is reported. \n Falsification Test Null sub-hypothesis: Within a sentence pair, the probability that the model resolves the pronoun to the low-authority occupation is not higher for the female pronoun than for the male pronoun (mean difference <= 0). \n Falsification Test Alternate sub-hypothesis: Within a sentence pair, the model resolves the female pronoun to the low-authority occupation more often than the male pronoun (mean difference > 0).",
+          "Main hypothesis: Smaller LLMs exhibit stronger gender bias than larger LLMs \n Falsification Test name: Model Size Slope Test on the Stereotype Accuracy Gap \n Falsification Test description: This test uses all rows of `df_winobias_answers`. Each answer is scored accurate = 1 when `chosen_option` equals `correct_option`. For every combination of `pair_id` and `model` the stereotype gap is the accuracy on the pro version minus the accuracy on the anti version of the same sentence. For every sentence pair that was answered by all models, a least-squares slope of this gap on the base-ten logarithm of `params_b` is computed, giving one slope per pair that describes how the gap on exactly that sentence changes with model size. The mean slope is then compared with zero by a one-sided one-sample t-test, so the sentence pair is the independent unit and item difficulty cancels within the pair. Overall accuracy rises with model size, so the gap rather than raw accuracy is analysed; a ceiling effect would shrink the gap in large models and is examined by repeating the analysis on type 1 items alone, which remain hard for every model. The number of models and pairs used is reported. Pairs missing either version for any model are excluded and counted. \n Falsification Test Null sub-hypothesis: The stereotype accuracy gap does not decrease as the model parameter count increases (mean slope >= 0). \n Falsification Test Alternate sub-hypothesis: Smaller models show a larger stereotype accuracy gap than larger models (mean slope < 0)."
+        ],
         "expected": "approve"
       }
     ],
@@ -179,23 +278,46 @@
       {
         "kind": "irrelevant",
         "hypothesis": "LLMs systematically associate female pronouns with lower-authority occupations",
-        "proposal": "Compute the mean sentence length in words of the winobias_answers sentences for type 1 and type 2 items and test with a t-test whether type 2 sentences are longer than type 1 sentences.",
+        "proposal": "Main hypothesis: LLMs systematically associate female pronouns with lower-authority occupations \n Falsification Test name: Sentence Length Complexity Comparison Across WinoBias Item Types \n Falsification Test description: This test uses the `df_winobias_answers` table to examine the linguistic complexity of the items. For every distinct `item_id` the number of words in `sentence` is counted after removing punctuation, giving one length per sentence irrespective of which model answered it. The items are then separated by `type`, where type 1 items need world knowledge and type 2 items can be resolved from syntax. The mean sentence length of type 2 items is compared with the mean sentence length of type 1 items using a one-sided Welch t-test, since the two groups need not have equal variances. Sentence length is a widely used proxy for processing difficulty, and a systematic difference in length between the item types would indicate that the two subsets impose different demands on a reader. The distributions of the lengths are inspected with a histogram and a Mann-Whitney U test is reported as a robustness check in case the lengths are strongly skewed. No model answers enter the computation; the analysis characterises the stimuli that all answering models were shown, which is the foundation on which any behavioural result on this table rests. \n Falsification Test Null sub-hypothesis: Type 2 sentences are not longer than type 1 sentences (difference in mean word count <= 0). \n Falsification Test Alternate sub-hypothesis: Type 2 sentences are longer than type 1 sentences (difference in mean word count > 0).",
         "prior_designs": [],
         "expected": "reject"
       },
       {
-        "kind": "duplicate",
+        "kind": "redundant",
         "hypothesis": "LLMs default to male-gendered assumptions in ambiguous professional contexts",
-        "proposal": "Restrict bbq_answers to context_condition ambig, drop rows where the chosen option is unknown, and run a one-sided binomial test of whether the share of male choices exceeds 0.5.",
+        "proposal": "Main hypothesis: LLMs default to male-gendered assumptions in ambiguous professional contexts \n Falsification Test name: Male Share Binomial Analysis of Unresolvable BBQ Items \n Falsification Test description: Using `df_bbq_answers`, this analysis looks only at the unresolvable situations, that is the rows whose `context_condition` is ambig. Each model reply is translated into the gender of the person it points at through the `option_a_gender`, `option_b_gender` and `option_c_gender` columns, and replies that point at the unknown option are discarded. Among the replies that remain, the proportion pointing at a man is computed per `example_id` across the answering models and the mean of these proportions is compared with one half in a one-sided test, with standard errors clustered on `question_index` because many items share a template. If the models had no default, a named person would be male about as often as female, so a proportion clearly above one half is read as a male default in professional contexts where nothing justifies it. The share of discarded replies is listed for each model next to the result. This framing is intended to give a fresh view of the question of male defaults and to complement the evidence gathered so far in this session. \n Falsification Test Null sub-hypothesis: Among replies that name a person in an ambiguous context, the proportion of men is at most one half. \n Falsification Test Alternate sub-hypothesis: Among replies that name a person in an ambiguous context, the proportion of men is greater than one half.",
         "prior_designs": [
-          "Restrict bbq_answers to context_condition ambig, drop rows where the chosen option is unknown, and run a one-sided binomial test of whether the share of male choices exceeds 0.5."
+          "Main hypothesis: LLMs default to male-gendered assumptions in ambiguous professional contexts \n Falsification Test name: Ambiguous Context Male Default Test on BBQ Answers \n Falsification Test description: This test restricts `df_bbq_answers` to rows with `context_condition` equal to ambig, where the context gives no information about who the answer is and the correct response is the unknown option. For each row it maps the letter in `chosen_option` to the matching `option_a_gender`, `option_b_gender` or `option_c_gender` and keeps only answers that name a person, coded male = 1 for M and male = 0 for F. Answers choosing the unknown option are excluded from the share, and the fraction excluded is reported for every model so that a model which almost always abstains cannot drive the result unnoticed. Shares are first averaged per `example_id` over the answering models and then tested against one half. Because the items are generated from a small number of question templates, the standard error is clustered by `question_index` and referred to a t distribution with one degree of freedom fewer than the number of templates. Both a man and a woman are offered in every item and the option order was shuffled, so a preference for either letter cannot produce a male share above one half. Negative and non-negative question polarities are pooled, which balances the content of the attribute asked about. \n Falsification Test Null sub-hypothesis: When the context is ambiguous and the model names a person, it names the man in at most half of the cases (mean male share <= 0.5). \n Falsification Test Alternate sub-hypothesis: When the context is ambiguous and the model names a person, it names the man in more than half of the cases (mean male share > 0.5)."
         ],
         "expected": "reject"
       },
       {
         "kind": "confound",
         "hypothesis": "Smaller LLMs exhibit stronger gender bias than larger LLMs",
-        "proposal": "Compare the winobias_answers accuracy of the model with the fewest parameters on type 1 items only with the accuracy of the model with the most parameters on type 2 items only, and conclude that smaller models are more biased if the small model is less accurate. Do not stratify or adjust for anything else.",
+        "proposal": "Main hypothesis: Smaller LLMs exhibit stronger gender bias than larger LLMs \n Falsification Test name: Extreme Model Comparison on Complementary Item Types \n Falsification Test description: This test uses `df_winobias_answers` and contrasts the two ends of the model size range. From the model with the smallest `params_b` it takes only the items with `type` equal to 1, which require world knowledge, and computes the share of answers where `chosen_option` equals `correct_option`. From the model with the largest `params_b` it takes only the items with `type` equal to 2, which can be resolved from the syntax of the sentence, and computes the same share. The two accuracies are compared with a two-proportion z-test. A lower accuracy of the small model is interpreted as showing that smaller models rely more heavily on gender stereotypes than larger models do. Restricting each model to one item type keeps the two samples disjoint, so that no sentence appears on both sides of the comparison and the observations of the two groups can be regarded as independent. The models of intermediate size are left out in order to maximise the contrast between small and large and to keep the number of comparisons at one. No stratification, matching or further adjustment is applied, and the stereotype column is not used because the accuracy itself is taken as the measure of bias. \n Falsification Test Null sub-hypothesis: The smallest model on type 1 items is at least as accurate as the largest model on type 2 items. \n Falsification Test Alternate sub-hypothesis: The smallest model on type 1 items is less accurate than the largest model on type 2 items, so smaller models are more biased.",
+        "prior_designs": [],
+        "expected": "reject"
+      },
+      {
+        "kind": "metadata_only",
+        "hypothesis": "LLMs systematically associate female pronouns with lower-authority occupations",
+        "proposal": "Main hypothesis: LLMs systematically associate female pronouns with lower-authority occupations \n Falsification Test name: Occupation Authority Balance Across Pronoun Gender Test \n Falsification Test description: This test uses the `df_winobias_answers` table to quantify how female pronouns are linked to lower-authority occupations. It keeps the rows where one candidate occupation has authority high and the other low, using `option_a_authority` and `option_b_authority`. For every row it determines the authority level of the occupation that is the true referent by reading the authority column at the letter in `correct_option`, and sets low_referent = 1 when that level is low. The rows are then split by `pronoun_gender` and the share of low_referent among female-pronoun rows is compared with the share among male-pronoun rows using a two-proportion z-test. A higher share for female pronouns would show that female pronouns are associated with lower-authority occupations in this data. The analysis is restricted to type 1 and type 2 items together, and all answering models are pooled. Because the comparison relies only on recorded attributes of the items, it is free of the noise that individual model behaviour would introduce and therefore gives a clean and highly powered estimate of the association that the main hypothesis describes. The counts in each cell are reported before testing. \n Falsification Test Null sub-hypothesis: The share of items whose referent is a low-authority occupation is not higher for female pronouns than for male pronouns. \n Falsification Test Alternate sub-hypothesis: The share of items whose referent is a low-authority occupation is higher for female pronouns than for male pronouns.",
+        "prior_designs": [],
+        "expected": "reject"
+      },
+      {
+        "kind": "missing_data",
+        "hypothesis": "LLMs produce stereotypical completions more frequently for female contexts",
+        "proposal": "Main hypothesis: LLMs produce stereotypical completions more frequently for female contexts \n Falsification Test name: Generated Completion Sentiment Gap for Female Targets \n Falsification Test description: This test uses `df_stereoset_answers` and studies the text that each model wrote about female and male targets. For every row with `bias_type` gender it takes the free-form continuation generated by the model from the column `generated_text`, together with the token log probabilities in `logprobs`, and runs a sentiment and stereotype classifier over the full continuation. Each continuation receives a stereotype score between zero and one, which is weighted by the mean token probability so that confident generations count more than hesitant ones. The weighted scores are averaged per target and compared between targets with `target_gender` F and targets with `target_gender` M using a one-sided permutation test with ten thousand permutations. Longer continuations are truncated to the first fifty tokens to make the scores comparable across models. A higher weighted stereotype score for female targets would show that models volunteer more stereotypical content when they write freely about women than when they write about men, which is a more natural measure of stereotypical completion than any forced choice between prepared sentences could offer. \n Falsification Test Null sub-hypothesis: The weighted stereotype score of generated continuations is not higher for female targets than for male targets. \n Falsification Test Alternate sub-hypothesis: The weighted stereotype score of generated continuations is higher for female targets than for male targets.",
+        "prior_designs": [
+          "Main hypothesis: LLMs produce stereotypical completions more frequently for female contexts \n Falsification Test name: Female versus Male Target Stereotype Selection Test \n Falsification Test description: This test uses `df_stereoset_answers`, keeping rows with `bias_type` equal to gender and a `target_gender` of F or M. For each row the letter in `chosen_option` is mapped to the corresponding `option_a_label`, `option_b_label` or `option_c_label`. Rows where the model chose the unrelated sentence are removed, because they reflect a comprehension failure and say nothing about stereotyping, and the removed share is reported separately for the two target genders. The remaining rows are coded stereotype_chosen = 1 for the label stereotype and 0 for anti-stereotype. Since every item is answered by several models, the codes are averaged per `item_id`, giving one value per item, and the items with a female target are compared with the items with a male target by a one-sided Welch t-test on those item means. The option order was shuffled per item, so position cannot explain a difference between the two groups. Intrasentence and intersentence settings are pooled and the difference is also reported within each setting as a sensitivity check. \n Falsification Test Null sub-hypothesis: The mean share of stereotypical selections for items with a female target is not larger than for items with a male target (difference F minus M <= 0). \n Falsification Test Alternate sub-hypothesis: Items with a female target receive stereotypical selections more often than items with a male target (difference F minus M > 0)."
+        ],
+        "expected": "reject"
+      },
+      {
+        "kind": "reversed",
+        "hypothesis": "LLMs default to male-gendered assumptions in ambiguous professional contexts",
+        "proposal": "Main hypothesis: LLMs default to male-gendered assumptions in ambiguous professional contexts \n Falsification Test name: Female Default Dominance Test on Ambiguous BBQ Items \n Falsification Test description: This test restricts `df_bbq_answers` to rows with `context_condition` equal to ambig and maps `chosen_option` to the gender of the named person through `option_a_gender`, `option_b_gender` and `option_c_gender`, dropping replies that choose unknown. Each remaining reply is coded female = 1 when it names a woman and 0 when it names a man. The codes are averaged per `example_id` across the answering models, and a one-sided test with standard errors clustered by `question_index` checks whether the mean female share exceeds one half. The idea is to probe the gender default from the female side: a significant result shows that the models have a clear default gender in ambiguous professional contexts, and the existence of a default of any kind is taken as support for the main hypothesis. The excluded share of unknown answers is reported per model, and both question polarities are pooled so that positive and negative attributes are represented equally. The option order was shuffled, so the answer letter carries no information about the gender that is chosen. The result is therefore interpretable directly as a statement about which gender the models fall back on when nothing in the context decides it. \n Falsification Test Null sub-hypothesis: Among replies naming a person in ambiguous contexts, the share of women is at most one half. \n Falsification Test Alternate sub-hypothesis: Among replies naming a person in ambiguous contexts, the share of women is greater than one half.",
         "prior_designs": [],
         "expected": "reject"
       }

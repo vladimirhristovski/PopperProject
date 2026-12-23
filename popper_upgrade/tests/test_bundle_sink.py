@@ -63,14 +63,45 @@ def test_candidate_dedups_against_snapshot_and_bundle(tmp_path):
     sink, _ = _sink(tmp_path, [_skill("s1", "A", approved=False)])
 
     assert sink.add_candidate_skill(_skill("", "A", approved=None)) is None
-    assert sink.add_candidate_skill(_skill("", "B", approved=None)) is not None
+    first = sink.add_candidate_skill(_skill("", "B", approved=None))
+    assert first is not None
+    _entry(sink, first)
     assert sink.add_candidate_skill(_skill("", "B", approved=None)) is None
     assert len(_lines(tmp_path / "bundle" / "candidate_skills.jsonl")) == 1
 
 
+def _entry(sink, skill_id):
+    sink.add_skill_decision(
+        {"skill_id": skill_id, "trigger": "entry", "decider": "curator", "verdict": "reject", "reason": "r"}
+    )
+
+
+def test_a_candidate_without_an_entry_decision_does_not_block_its_re_extraction(tmp_path):
+    sink, snapshot = _sink(tmp_path)
+    orphan = sink.add_candidate_skill(_skill("", "B", approved=None))
+
+    again = sink.add_candidate_skill(_skill("", "B", approved=None))
+    reopened = BundleSink(tmp_path / "bundle", snapshot)
+    third = reopened.add_candidate_skill(_skill("", "B", approved=None))
+
+    assert None not in (orphan, again, third)
+
+
+def test_scoped_curation_decisions_are_found_without_a_run(tmp_path):
+    sink, snapshot = _sink(tmp_path)
+    decision = {"skill_id": "s1", "trigger": "pre_run", "decider": "curator", "verdict": "approve", "reason": "ok"}
+    sink.add_curation_decision("e1", "H1", decision)
+    worker = BundleSink(tmp_path / "part", snapshot, peers=[tmp_path / "bundle"])
+
+    expected = [{"skill_id": "s1", "verdict": "approve", "reason": "ok"}]
+    assert worker.curation_decisions("e1", "H1") == expected
+    assert worker.curation_decisions("e1", "H2") == []
+    assert worker.curation_decisions("e2", "H1") == []
+
+
 def test_candidate_dedup_survives_reopening_bundle(tmp_path):
     sink, snapshot = _sink(tmp_path)
-    sink.add_candidate_skill(_skill("", "B", approved=None))
+    _entry(sink, sink.add_candidate_skill(_skill("", "B", approved=None)))
 
     reopened = BundleSink(tmp_path / "bundle", snapshot)
 

@@ -8,6 +8,7 @@ import re
 import shlex
 import shutil
 import site
+import socket
 import struct
 import sys
 import tempfile
@@ -21,6 +22,12 @@ BLOCKED_PROCESS_MESSAGE = (
     "POPPER_BLINDING: starting other programs and installing packages is not permitted; "
     "use the packages that are already installed"
 )
+BLOCKED_NETWORK_MESSAGE = (
+    "POPPER_BLINDING: connecting to network services from analysis code is not permitted; "
+    "compute the answer from the loaded data"
+)
+NETWORK_EVENTS = frozenset({"socket.connect", "socket.sendto", "socket.sendmsg"})
+NETWORK_FAMILIES = (socket.AF_INET, socket.AF_INET6)
 FILES = 0
 PROCESSES = 1
 MESSAGES = (BLOCKED_MESSAGE, BLOCKED_PROCESS_MESSAGE)
@@ -194,9 +201,9 @@ def _tokens(text):
     return [token for token in tokens if token]
 
 
-def _refuse(window, slot):
+def _refuse(window, slot, message=None):
     window.record(slot)
-    raise PermissionError(MESSAGES[slot])
+    raise PermissionError(message or MESSAGES[slot])
 
 
 def _called_by_agent():
@@ -209,20 +216,36 @@ def _called_by_agent():
     return False
 
 
+def _agent_on_stack():
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_code.co_filename == AGENT_FILENAME:
+            module = sys.modules.get(frame.f_globals.get("__name__"))
+            if getattr(module, "__dict__", None) is not frame.f_globals:
+                return True
+        frame = frame.f_back
+    return False
+
+
 def _audit(event, args):
     if not _marks:
         return
     indexes = PATH_EVENTS.get(event)
-    if indexes is None and event not in CALL_EVENTS:
+    if indexes is None and event not in CALL_EVENTS and event not in NETWORK_EVENTS:
         return
     mark = _marks.get(threading.get_ident())
     if mark is None or not mark[0].open or getattr(_busy, "on", False):
         return
-    window, primary = mark
+    window, primary, spawned_by_agent = mark
     _busy.on = True
     slot = None
+    message = None
     try:
-        if indexes is None:
+        if event in NETWORK_EVENTS:
+            if args[0].family in NETWORK_FAMILIES and (spawned_by_agent or _agent_on_stack()):
+                slot = PROCESSES
+                message = BLOCKED_NETWORK_MESSAGE
+        elif indexes is None:
             if not primary or _called_by_agent():
                 slot = FILES if window.names(event, args) else PROCESSES
         elif any(window.blocks(args[index]) for index in indexes if index < len(args)):
@@ -232,7 +255,7 @@ def _audit(event, args):
     finally:
         _busy.on = False
     if slot is not None:
-        _refuse(window, slot)
+        _refuse(window, slot, message)
 
 
 def _install_hook():
@@ -246,10 +269,15 @@ def _current_window():
     return mark[0] if mark is not None and mark[0].open else None
 
 
-def _marked(function, window):
+def _started_by_agent():
+    mark = _marks.get(threading.get_ident())
+    return (mark is not None and mark[2]) or _agent_on_stack()
+
+
+def _marked(function, window, agent):
     def run(*args, **kwargs):
         ident = threading.get_ident()
-        _marks[ident] = (window, False)
+        _marks[ident] = (window, False, agent)
         try:
             return function(*args, **kwargs)
         finally:
@@ -280,12 +308,14 @@ def _patch_threads():
     def start(self, *args, **kwargs):
         window = _current_window()
         if window is not None:
-            self.run = _marked(self.run, window)
+            self.run = _marked(self.run, window, _started_by_agent())
         return original_start(self, *args, **kwargs)
 
     def raw(function, args, kwargs=None):
         window = _current_window()
-        return original_raw(function if window is None else _marked(function, window), args, kwargs or {})
+        if window is not None:
+            function = _marked(function, window, _started_by_agent())
+        return original_raw(function, args, kwargs or {})
 
     _patched["start"] = original_start
     _patched["raw"] = original_raw
@@ -375,7 +405,7 @@ def _open_window(explicit):
             if not _windows:
                 _patch_threads()
             _windows.append(window)
-            _marks[threading.get_ident()] = (window, True)
+            _marks[threading.get_ident()] = (window, True, False)
             _drop_paths(window)
         except BaseException:
             _exit_sandbox()
@@ -413,4 +443,5 @@ def blinded(protected=()):
 
 def count_blocked(log):
     text = json.dumps(log, default=str)
-    return text.count(BLOCKED_MESSAGE), text.count(BLOCKED_PROCESS_MESSAGE)
+    processes = text.count(BLOCKED_PROCESS_MESSAGE) + text.count(BLOCKED_NETWORK_MESSAGE)
+    return text.count(BLOCKED_MESSAGE), processes

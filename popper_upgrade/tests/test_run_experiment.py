@@ -19,7 +19,7 @@ from popper_upgrade.eval.run_experiment import (
 from popper_upgrade.eval.spec import load_spec, run_identity
 from popper_upgrade.serving.usage import UsageCounter
 from popper_upgrade.skills.schema import Skill
-from popper_upgrade.tests.fakes import OLLAMA_MODEL, FakeEmbedder, FakeSink, write_snapshot
+from popper_upgrade.tests.fakes import OLLAMA_MODEL, FakeCurator, FakeEmbedder, FakeSink, write_snapshot
 
 HYPOTHESES = [{"id": "h1", "text": "gender hypothesis one"}, {"id": "h2", "text": "gender hypothesis two"}]
 DATASETS = [{"name": "bbq_answers", "permutable_columns": ["chosen_option"]}]
@@ -61,7 +61,7 @@ def serving(monkeypatch):
     monkeypatch.setattr(module, "serving_for", fake)
 
     def agents(kwargs, skills, reviewer, extractor, guided=False):
-        return (object() if skills else None, object() if reviewer else None, None)
+        return (FakeCurator() if skills else None, object() if reviewer else None, None)
 
     monkeypatch.setattr(module, "build_agents", agents)
     return entered
@@ -87,6 +87,7 @@ def _write_spec(tmp_path, **changes):
 
 def _reference(directory, entries=None):
     directory.mkdir(parents=True, exist_ok=True)
+    (directory / "bbq_answers.csv").write_text("context,chosen_option\nc1,A\nc2,B\nc3,C\n", encoding="utf-8")
     path = directory / "reference.json"
     if entries is not None or not path.exists():
         entries = entries or {hypothesis["text"]: {"verdict": None} for hypothesis in HYPOTHESES}
@@ -248,7 +249,10 @@ def _learning_spec(tmp_path, **changes):
     return _write_spec(tmp_path, source=source, train_tasks=["gender_bias_train"], **changes)
 
 
-def _frozen(tmp_path, skills=()):
+LEARNED_SKILL = Skill("learned", "a", "t", "", "social science", "train hypothesis one", approved=True)
+
+
+def _frozen(tmp_path, skills=(LEARNED_SKILL,)):
     embedder = FakeEmbedder()
     path = write_snapshot(
         tmp_path / "frozen.json",
@@ -274,7 +278,7 @@ class _Recorder:
         return self.frozen
 
 
-def _learning(tmp_path, events, skills=()):
+def _learning(tmp_path, events, skills=(LEARNED_SKILL,)):
     recorder = _Recorder(_frozen(tmp_path, skills), events)
     sink = FakeSink()
     live = _Library(1)
@@ -295,7 +299,7 @@ def ordered_sessions(monkeypatch, sessions, serving):
 
     def agents(kwargs, skills, reviewer, extractor, guided=False):
         agent_calls.append((skills, reviewer, extractor))
-        return (object(), object(), object() if extractor else None)
+        return (FakeCurator(), object(), object() if extractor else None)
 
     monkeypatch.setattr(module, "build_agents", agents)
     return events, agent_calls
@@ -1208,7 +1212,9 @@ def test_resume_after_the_freeze_keeps_the_frozen_library_and_experiment(tmp_pat
 
     monkeypatch.setattr(module, "RunSession", Persisting)
     monkeypatch.setattr(
-        module, "build_agents", lambda kwargs, skills, reviewer, extractor, guided=False: (object(),) * 3
+        module,
+        "build_agents",
+        lambda kwargs, skills, reviewer, extractor, guided=False: (FakeCurator(), object(), object())
     )
     spec = _learning_spec(tmp_path)
 
@@ -1251,6 +1257,7 @@ def _dying_serving(monkeypatch, alive_for, detail=None):
             checks.append(1)
             return len(checks) <= alive_for
 
+        alive.exited = lambda: True
         counter.alive = alive
         if detail is not None:
             counter.upstream_error = lambda: detail
@@ -1303,6 +1310,7 @@ def test_vllm_models_get_an_http_health_probe_by_default(tmp_path, sessions, mon
     monkeypatch.setattr(module, "serving_for", fake)
     monkeypatch.setattr(module, "check_environment", lambda model, environment: None)
     monkeypatch.setattr(module, "server_responding", lambda port: probed.append(port) or False)
+    monkeypatch.setattr(module, "SERVER_PATIENCE_S", 0)
     embedder = FakeEmbedder()
     path = write_snapshot(
         tmp_path / "snap.json",
@@ -1376,6 +1384,23 @@ def test_parallel_receives_unfinished_keys_in_expand_order_and_skips_completed(t
 
     assert sessions == []
     assert len(calls) == 1 and calls[0][0] == order[7:]
+
+
+def test_runs_recovered_from_leftover_parts_are_not_pending(tmp_path, sessions, serving):
+    source = _snapshot(tmp_path)
+    sink = FakeSink()
+    _run(tmp_path, source, sink)
+    order = [run_identity(s.spec) for s in sessions]
+    calls = []
+
+    def parallel(pending, *rest):
+        calls.append(pending)
+
+    parallel.recover = lambda keys: setattr(sink, "completed", set(keys[:2]))
+
+    _run(tmp_path, source, sink, parallel=parallel)
+
+    assert calls == [order[2:]]
 
 
 def test_parallel_gets_budget_stop_and_liveness_hooks(tmp_path, sessions, serving):

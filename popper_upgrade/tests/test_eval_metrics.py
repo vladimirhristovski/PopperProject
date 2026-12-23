@@ -302,3 +302,43 @@ def test_curator_errors_count_failed_decisions_and_failed_candidate_reviews():
 
     assert metrics.curator_errors(runs, decisions) == {"n": 4, "decisions": 2, "candidates": 2}
     assert metrics.curator_errors([], []) == {"n": 0, "decisions": 0, "candidates": 0}
+
+
+def test_false_acceptance_counts_original_runs_with_a_false_reference():
+    runs = [
+        _run(res=True, answer=False),
+        _run(res=False, answer=False),
+        _run(res=True, answer=True),
+        _run(res=True, answer=None),
+        _run(res=True, answer=False, permuted=True),
+    ]
+
+    result = metrics.false_acceptance(runs)
+
+    assert (result["n"], result["k"]) == (2, 1)
+
+
+@pytest.mark.parametrize(
+    "only_a, only_b, p", [(0, 0, 1.0), (0, 5, 0.0625), (5, 0, 0.0625), (2, 2, 1.0), (1, 9, 0.021484)]
+)
+def test_exact_mcnemar(only_a, only_b, p):
+    assert metrics.mcnemar_exact(only_a, only_b) == pytest.approx(p, abs=1e-6)
+
+
+def test_paired_type1_matches_arms_on_the_same_permuted_table():
+    def run(hypothesis, seed, res, permuted=True):
+        return _run(res=res, permuted=permuted, task="t", hypothesis=hypothesis, permute_seed=seed, replicate=seed)
+
+    baseline = [run("h1", 201, True), run("h1", 202, True), run("h2", 201, False), run("h2", 299, True)]
+    skills = [run("h1", 201, False), run("h1", 202, True), run("h2", 201, False), run("h1", 201, True, False)]
+
+    (pair,) = metrics.paired_type1({"skills": skills, "baseline": baseline})
+
+    assert (pair["arm_a"], pair["arm_b"], pair["n_pairs"]) == ("baseline", "skills", 3)
+    assert (pair["rejections_a"], pair["rejections_b"], pair["only_a"], pair["only_b"]) == (2, 1, 1, 0)
+    assert pair["difference"] == pytest.approx(1 / 3)
+    assert pair["p_value"] == 1.0
+    assert [(row["hypothesis"], row["n_pairs"], row["only_a"]) for row in pair["hypotheses"]] == [
+        ("h1", 2, 1),
+        ("h2", 1, 0),
+    ]

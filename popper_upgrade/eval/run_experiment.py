@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -12,6 +13,7 @@ from popper_upgrade.db.registry_repo import prompt_hash
 from popper_upgrade.eval.benchmark import discoverybench_examples, gender_examples
 from popper_upgrade.eval.controls import flags_for_arm, source_for_arm
 from popper_upgrade.eval.learning import db_learning
+from popper_upgrade.eval.readiness import curate_evaluation
 from popper_upgrade.eval.spec import (
     LEARN_ARM,
     check_snapshot_isolation,
@@ -76,15 +78,74 @@ def server_responding(port, attempts=2, pause=1.0):
     return False
 
 
+SERVER_PATIENCE_S = 600.0
+SERVER_RETRY_PAUSE_S = 10.0
+PROC_DIR = "/proc"
+SERVER_COMMAND_MARKS = (b"vllm.entrypoints", b"VLLM::")
+
+
+def _process_stat(pid):
+    try:
+        fields = Path(PROC_DIR, str(pid), "stat").read_bytes().rsplit(b")", 1)[1].split()
+        return fields[0], int(fields[1])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _server_pids(parents):
+    try:
+        entries = [entry for entry in os.listdir(PROC_DIR) if entry.isdigit()]
+    except OSError:
+        return []
+    found = []
+    for entry in entries:
+        stat = _process_stat(entry)
+        if stat is None or stat[1] not in parents:
+            continue
+        try:
+            command = Path(PROC_DIR, entry, "cmdline").read_bytes()
+        except OSError:
+            continue
+        if any(mark in command for mark in SERVER_COMMAND_MARKS):
+            found.append(int(entry))
+    return found
+
+
+def server_exit_watch():
+    pids = _server_pids({os.getpid(), os.getppid()})
+
+    def exited():
+        return bool(pids) and all((_process_stat(pid) or (b"Z",))[0] in (b"Z", b"X") for pid in pids)
+
+    return exited
+
+
+def await_server(alive):
+    if alive():
+        return True
+    exited = getattr(alive, "exited", None)
+    deadline = time.monotonic() + SERVER_PATIENCE_S
+    while time.monotonic() < deadline and not (exited is not None and exited()):
+        time.sleep(SERVER_RETRY_PAUSE_S)
+        if alive():
+            return True
+    return False
+
+
 def _liveness(counter, model_row):
     alive = getattr(counter, "alive", None)
     if alive is None and model_row["backend"] == "vllm":
-        return lambda: server_responding(counter.port)
+
+        def probe():
+            return server_responding(counter.port)
+
+        probe.exited = server_exit_watch()
+        return probe
     return alive or (lambda: True)
 
 
 def _require_alive(context):
-    if context["alive"]():
+    if await_server(context["alive"]):
         context["started"] += 1
         return
     detail = context["counter"].upstream_error() if hasattr(context["counter"], "upstream_error") else None
@@ -335,6 +396,45 @@ def _check_finished_learning(learning, base, learn_id, learn_examples, learning_
         _check_learn_outcome(learning, base, learn_id, learning_stops)
 
 
+def _check_curation(spec, source, sink, model_row, examples, popper_kwargs, experiment_id, context):
+    if not any(flags_for_arm(arm)[0] for arm in spec.arms):
+        return
+    curator = build_agents(popper_kwargs, True, False, False, uses_guided_extraction(model_row))[0]
+    resolver, _ = session_wiring(source)
+    unusable, errors = curate_evaluation(source, curator, sink, experiment_id, examples, resolver)
+    if not context["learning_stops"]:
+        return
+    if errors:
+        from cluster.common import RetryableStop
+
+        _require_alive(context)
+        hypothesis, reason = next(iter(errors.items()))
+        raise RetryableStop(f"curation of the frozen library could not finish for '{hypothesis}': {reason}")
+    if unusable:
+        details = "; ".join(f"'{hypothesis}': {reason}" for hypothesis, reason in unusable.items())
+        raise LearningFailed(
+            f"no usable skill for {len(unusable)} evaluation hypotheses after curating the frozen library, "
+            f"so the skill arms would equal the baseline: {details}; {RECOVERY}"
+        )
+
+
+def _freeze_phase(
+    spec, learning, sink, model_row, examples, popper_kwargs, per_task, identity, context, after_freeze=None
+):
+    source = learning.freeze(identity["learn_experiment_id"])
+    check_snapshot_isolation(source, {example["hypothesis"] for example in examples})
+    data_sha256 = context["data_sha256"]
+    experiment_id = experiment_id_for(spec, source.snapshot_id, per_task, data_sha256=data_sha256)
+    extra = {"phase": "evaluate", **identity, "planned_runs": planned_counts(spec, examples)}
+    _open_experiment(sink, spec, experiment_id, per_task, data_sha256=data_sha256, **extra)
+    try:
+        _check_curation(spec, source, sink, model_row, examples, popper_kwargs, experiment_id, context)
+    finally:
+        if after_freeze is not None:
+            after_freeze()
+    return source, experiment_id
+
+
 def _run_one(run, spec, source, sink, agents, counter, context, resolver):
     flags = flags_for_arm(run.arm)
     if flags not in agents:
@@ -357,9 +457,12 @@ def _run_one(run, spec, source, sink, agents, counter, context, resolver):
 def _evaluate_phase(
     spec, source, sink, model_row, examples, popper_kwargs, environment, experiment_id, counter, context, parallel=None
 ):
-    done = sink.completed_runs(experiment_id)
     resolver, _ = session_wiring(source)
     runs = expand(spec, model_row, examples, popper_kwargs, environment, experiment_id, source.snapshot_id)
+    recover = getattr(parallel, "recover", None)
+    if recover is not None:
+        recover([run_identity(run) for run in runs])
+    done = sink.completed_runs(experiment_id)
     stop_requested = context["stop_requested"]
     budget = context["budget"]
     if parallel is not None:
@@ -527,18 +630,10 @@ def run_experiment(
                 if (stop_requested is not None and stop_requested()) or (budget is not None and budget.exhausted):
                     return learn_id
                 _check_learn_outcome(learning, source, learn_id, learning_stops)
-                source = learning.freeze(learn_id)
-                check_snapshot_isolation(source, {example["hypothesis"] for example in examples})
-                experiment_id = experiment_id_for(spec, source.snapshot_id, per_task, data_sha256=data_sha256)
-                extra = {
-                    "phase": "evaluate",
-                    "base_snapshot_id": base_id,
-                    "learn_experiment_id": learn_id,
-                    "planned_runs": planned,
-                }
-                _open_experiment(sink, spec, experiment_id, per_task, data_sha256=data_sha256, **extra)
-                if after_freeze is not None:
-                    after_freeze()
+                identity = {"base_snapshot_id": base_id, "learn_experiment_id": learn_id}
+                source, experiment_id = _freeze_phase(
+                    spec, learning, sink, model_row, examples, popper_kwargs, per_task, identity, context, after_freeze
+                )
             _evaluate_phase(
                 spec,
                 source,

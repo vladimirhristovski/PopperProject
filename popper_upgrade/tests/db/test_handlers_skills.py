@@ -141,7 +141,8 @@ def test_preview_matches_proposal_agent_retrieval(ctx, db, plain_user):
     agent = SkillAugmentedProposalAgent(FakeProposalAgent(), ctx.skills(db))
     agent.go(hypothesis)
     preview = handlers.retrieval_preview(ctx, plain_user, hypothesis)
-    assert [row["id"] for row in preview] == agent.last_retrieved_ids == [match]
+    assert [row["id"] for row in preview] == agent.last_retrieved_ids
+    assert len(preview) == 2 and preview[0]["id"] == match
     assert preview[0]["similarity"] == pytest.approx(agent.last_retrieved[0][1])
 
 

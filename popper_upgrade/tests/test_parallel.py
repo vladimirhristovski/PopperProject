@@ -403,7 +403,7 @@ def test_unreadable_part_is_skipped_and_not_queued(tmp_path, capsys):
     def corrupting(command, **kwargs):
         child = original(command, **kwargs)
         part_dir = Path(command[command.index("--part-dir") + 1])
-        (part_dir / "runs.jsonl").write_text("{broken", encoding="utf-8")
+        (part_dir / "runs.jsonl").write_text("{broken\n{}\n", encoding="utf-8")
         return child
 
     rig.options["popen"] = corrupting
@@ -415,6 +415,24 @@ def test_unreadable_part_is_skipped_and_not_queued(tmp_path, capsys):
     assert store.merged_runs(rig.bundle) == {}
     assert not (rig.bundle / "parts" / f"{part_id(KEY)}.tar.gz").exists()
     assert "could not be merged" in capsys.readouterr().err
+
+
+def test_a_part_with_a_half_written_last_row_keeps_its_earlier_rows(tmp_path):
+    rig = Rig(tmp_path, outcome="running")
+    original = rig.popen
+
+    def truncating(command, **kwargs):
+        child = original(command, **kwargs)
+        part_dir = Path(command[command.index("--part-dir") + 1])
+        with (part_dir / "runs.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write('{"id": "run-1", "status": "compl')
+        return child
+
+    rig.options["popen"] = truncating
+
+    rig.run(rig.build(), [KEY])
+
+    assert store.merged_runs(rig.bundle)["run-1"]["status"] == "error"
 
 
 def test_failed_run_is_merged_as_error_and_not_queued(tmp_path):
@@ -506,6 +524,20 @@ def test_existing_part_dir_of_a_pending_key_is_settled_before_it_is_discarded(tm
     assert ("parts", part_id(KEY), tar) in rig.enqueued
     assert tar.is_file()
     assert rig.leftovers == [False]
+
+
+def test_recover_merges_and_queues_leftover_parts_without_starting_a_worker(tmp_path):
+    rig = Rig(tmp_path)
+    leftover = rig.bundle / "parts" / part_id(KEY)
+    _directory(leftover, [_row("old-c", "completed")])
+
+    rig.build().recover([KEY, OTHER_KEY])
+
+    assert _statuses(rig.bundle) == {"old-c": "completed"}
+    tar = rig.bundle / "parts" / f"{part_id(KEY)}.tar.gz"
+    assert set(rig.enqueued) == {("parts", part_id(KEY), tar)}
+    assert not leftover.exists()
+    assert rig.commands == []
 
 
 def test_existing_completed_part_tar_of_a_pending_key_is_kept_and_queued(tmp_path):
@@ -846,7 +878,7 @@ def test_a_failing_worker_is_an_outage_only_when_the_server_no_longer_answers(tm
     answering = Rig(tmp_path / "up", outcome="running", code=1)
     answering.build()([KEY], lambda key: True, None, lambda: True)
     gone = Rig(tmp_path / "down", outcome="running", code=1)
-    gone.build()([KEY], lambda key: True, None, lambda: False)
+    gone.build()([KEY], lambda key: True, None, lambda: not gone.commands)
 
     assert store.merged_runs(answering.bundle)["run-1"]["error"] == "the worker exited with code 1"
     assert store.merged_runs(gone.bundle)["run-1"]["error"] == store.OUTAGE_MESSAGE
@@ -892,7 +924,7 @@ def _recording_errors(rig, text, status="error"):
 
 
 def _run_with_probe(rig, up):
-    rig.build()([KEY], lambda key: True, None, lambda: up)
+    rig.build()([KEY], lambda key: True, None, lambda: up or not rig.commands)
 
 
 FLIGHT_ERROR = "InternalServerError('Error code: 502')"
@@ -932,7 +964,7 @@ def test_a_run_that_hit_its_own_time_cap_still_counts_when_the_server_is_gone(tm
     monkeypatch.setenv(parallel.RUN_TIMEOUT_ENV, "0.001")
     rig = Rig(tmp_path, outcome="running", duration=10**9, workers=1)
 
-    rig.build()([KEY], lambda key: True, None, lambda: False)
+    rig.build()([KEY], lambda key: True, None, lambda: not rig.commands)
 
     row = store.merged_runs(rig.bundle)["run-1"]
     assert row["error"] == parallel.TIMEOUT_MESSAGE and store.counts_as_attempt(row)

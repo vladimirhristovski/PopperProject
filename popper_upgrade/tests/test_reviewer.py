@@ -205,3 +205,9 @@ def test_gate_hands_the_real_agents_data_to_the_reviewer(monkeypatch):
     ReviewGate(real, Reviewer("claude-sonnet-4-5")).go("H", "base", {})
 
     assert "df_wino: pronoun_gender, chosen_option" in model.chain.calls[0]["input"]
+
+
+def test_guided_json_makes_the_reviewer_reason_before_deciding():
+    from popper_upgrade.reviewer.reviewer import ReviewVerdict
+
+    assert list(ReviewVerdict.model_json_schema()["properties"]) == ["reasoning", "approved"]

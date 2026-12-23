@@ -9,13 +9,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cluster.worker import worker_environment
-from popper_upgrade.eval.run_experiment import ServerExited
+from popper_upgrade.eval.run_experiment import SERVER_PATIENCE_S, ServerExited
 
 KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
 TERM_GRACE_S = 10.0
 PART_ID_LENGTH = 16
 LIVENESS_INTERVAL_S = 30.0
 LIVENESS_FAILURES = 3
+LIVENESS_TOLERANCE_S = SERVER_PATIENCE_S
 PACKAGE_ROOT = str(Path(__file__).resolve().parents[1])
 
 
@@ -69,6 +70,7 @@ class Dispatcher:
         liveness_interval_s=LIVENESS_INTERVAL_S,
         liveness_failures=LIVENESS_FAILURES,
         gate=None,
+        liveness_tolerance_s=None,
     ):
         self.workers = workers
         self.command_for = command_for
@@ -83,6 +85,7 @@ class Dispatcher:
         self.root = Path(root).absolute()
         self.liveness_interval_s = liveness_interval_s
         self.liveness_failures = liveness_failures
+        self.liveness_tolerance_s = LIVENESS_TOLERANCE_S if liveness_tolerance_s is None else liveness_tolerance_s
         self.gate = gate
 
     def run(self, pending, may_start, stop_requested, alive):
@@ -91,6 +94,8 @@ class Dispatcher:
         result = {"started": [], "finished": 0, "timed_out": [], "stale": []}
         next_probe = self.clock()
         failures = 0
+        down_since = None
+        exited = getattr(alive, "exited", None)
         try:
             while queue or live:
                 self._reap(live, result)
@@ -100,17 +105,24 @@ class Dispatcher:
                     break
                 if self.clock() >= next_probe:
                     next_probe = self.clock() + self.liveness_interval_s
-                    failures = 0 if alive() else failures + 1
-                    if failures >= self.liveness_failures:
+                    if alive():
+                        failures, down_since = 0, None
+                    else:
+                        failures += 1
+                        down_since = self.clock() if down_since is None else down_since
+                    if failures >= self.liveness_failures and (
+                        (exited is not None and exited()) or self.clock() - down_since >= self.liveness_tolerance_s
+                    ):
                         count = len(live)
                         self._terminate(live)
                         raise ServerExited(
                             f"the vLLM server did not respond to {failures} consecutive checks; "
                             f"terminated {count} running workers"
                         )
-                self._fill(queue, live, may_start, result)
+                if not failures:
+                    self._fill(queue, live, may_start, result)
                 self._enforce_timeouts(live)
-                if live:
+                if live or queue:
                     self.sleep(self.poll_s)
         except BaseException:
             self._terminate(live)

@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from popper_upgrade.answers.items import write_atomic
 from popper_upgrade.db.snapshot import SnapshotSkillSource, skills_content_hash
 from popper_upgrade.skills.schema import Skill
 
@@ -105,7 +106,7 @@ def freeze_bundle(snapshot_path, bundle_dir, embedder, key=None):
     payload["snapshot_id"] = str(uuid.uuid5(FREEZE_NAMESPACE, ":".join([base_id, *([key] if key else []), *new_ids])))
     payload["created_at"] = datetime.now(timezone.utc).isoformat()
     path = bundle_dir / FROZEN_SNAPSHOT
-    path.write_text(json.dumps(payload, default=str), encoding="utf-8")
+    write_atomic(path, json.dumps(payload, default=str))
     approved_total = sum(1 for entry in payload["skills"] if entry["approved"] is True)
     info = {
         "snapshot_id": payload["snapshot_id"],
@@ -119,14 +120,14 @@ def freeze_bundle(snapshot_path, bundle_dir, embedder, key=None):
         "approved_skills": approved_total,
         "empty_library": approved_total == 0,
     }
-    (bundle_dir / FREEZE_INFO).write_text(json.dumps(info, indent=2), encoding="utf-8")
+    write_atomic(bundle_dir / FREEZE_INFO, json.dumps(info, indent=2))
     return SnapshotSkillSource(path, embedder)
 
 
 def bundle_learning(snapshot_path, bundle_dir, embedder, library, sink):
     def freeze(key=None):
         existing = Path(bundle_dir) / FROZEN_SNAPSHOT
-        if existing.exists():
+        if existing.exists() and (Path(bundle_dir) / FREEZE_INFO).exists():
             return SnapshotSkillSource(existing, embedder)
         return freeze_bundle(snapshot_path, bundle_dir, embedder, key)
 

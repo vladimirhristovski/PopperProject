@@ -247,6 +247,8 @@ def test_three_consecutive_liveness_failures_terminate_workers(tmp_path):
         probes.append(rig.clock())
         return rig.clock() < 25
 
+    alive.exited = lambda: True
+
     with pytest.raises(ServerExited):
         rig.run(alive=alive)
 

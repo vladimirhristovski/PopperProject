@@ -1036,7 +1036,7 @@ def test_a_dead_server_after_a_failing_worker_is_an_outage_not_an_attempt(tmp_pa
     _evaluate_experiment(rig.bundle)
     _keyed(rig)
 
-    rig.build()([KEY], lambda key: True, None, lambda: False)
+    rig.build()([KEY], lambda key: True, None, lambda: not rig.commands)
 
     assert store.attempt_count(rig.bundle) == 0
     (row,) = store.final_runs(rig.bundle)
@@ -1186,7 +1186,7 @@ def test_runs_that_were_mid_flight_when_the_server_died_keep_all_three_attempts(
 
     def submit():
         before = job_module._standing(rig.bundle)
-        rig.build()(keys, lambda key: True, None, lambda: state["up"])
+        rig.build()(keys, lambda key: True, None, lambda: state["up"] or not rig.commands)
         job_module._record_outcome(tmp_path, rig.bundle, before, True)
 
     submit()
@@ -1208,6 +1208,7 @@ def _server_state(monkeypatch, state):
     import popper_upgrade.eval.run_experiment as experiment_module
 
     monkeypatch.setattr(experiment_module, "server_responding", lambda port, **kwargs: state["up"])
+    monkeypatch.setattr(experiment_module, "SERVER_PATIENCE_S", 0)
 
 
 def test_a_server_crash_before_any_run_finishes_does_not_stop_the_chain(job_env, monkeypatch, capsys):

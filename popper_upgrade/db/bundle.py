@@ -49,9 +49,15 @@ class BundleSink:
         self._snapshot = snapshot
         self._dedup_threshold = dedup_threshold
         self._runs = {}
+        decided = {
+            row.get("skill_id") for row in _read_lines(self._dir / SKILL_DECISIONS) if row.get("trigger") == "entry"
+        }
         self._candidate_vectors = [
-            self._unit(entry["embedding"]) for entry in _read_lines(self._dir / CANDIDATE_SKILLS)
+            self._unit(entry["embedding"])
+            for entry in _read_lines(self._dir / CANDIDATE_SKILLS)
+            if entry["id"] in decided
         ]
+        self._undecided = {}
         manifest = self._dir / MANIFEST
         if not manifest.exists():
             manifest.write_text(
@@ -128,7 +134,12 @@ class BundleSink:
             found.extend(
                 row
                 for row in _read_lines(directory / SKILL_DECISIONS)
-                if row.get("trigger") == "pre_run" and row.get("decider") == "curator" and row.get("run_id") in matching
+                if row.get("trigger") == "pre_run"
+                and row.get("decider") == "curator"
+                and (
+                    row.get("run_id") in matching
+                    or (row.get("experiment_id"), row.get("hypothesis")) == (experiment_id, hypothesis)
+                )
             )
         found.sort(key=lambda row: row.get("created_at", ""))
         return [{key: row[key] for key in ("skill_id", "verdict", "reason")} for row in found]
@@ -177,7 +188,12 @@ class BundleSink:
     def add_skill_decision(self, decision):
         row = {"id": str(uuid.uuid4()), "created_at": _now(), **decision}
         self._append(SKILL_DECISIONS, row)
+        if row.get("trigger") == "entry" and row.get("skill_id") in self._undecided:
+            self._candidate_vectors.append(self._undecided.pop(row["skill_id"]))
         return row["id"]
+
+    def add_curation_decision(self, experiment_id, hypothesis, decision):
+        return self.add_skill_decision({**decision, "experiment_id": experiment_id, "hypothesis": hypothesis})
 
     def add_candidate_skill(self, skill):
         vector = self._unit(self._snapshot.embedder.encode(skill.applicability))
@@ -198,7 +214,7 @@ class BundleSink:
                 "embedding": [float(x) for x in vector],
             },
         )
-        self._candidate_vectors.append(vector)
+        self._undecided[skill_id] = vector
         return skill_id
 
 
@@ -568,7 +584,10 @@ def _import_directory(conn, directory, trajectory_dir=None):
         frozen = _insert_frozen_snapshot(conn, directory)
         if frozen is not None:
             counts["frozen_snapshots"] = frozen
-        decisions = _read_lines(directory / SKILL_DECISIONS)
+        decisions = [
+            {key: value for key, value in row.items() if key not in ("experiment_id", "hypothesis")}
+            for row in _read_lines(directory / SKILL_DECISIONS)
+        ]
         reviews = _read_lines(directory / DESIGN_REVIEWS)
         runs, decisions, reviews, registry_counts = _ensure_registry(conn, directory, runs, decisions, reviews)
         if registry_counts:

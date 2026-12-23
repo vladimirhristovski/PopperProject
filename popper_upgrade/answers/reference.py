@@ -109,6 +109,46 @@ def welch(first, second, **extra):
     )
 
 
+def _cluster_t(diff, influence, clusters, params, **extra):
+    totals = pd.Series(influence).groupby(np.asarray(clusters)).sum().to_numpy()
+    n, count = len(influence), len(totals)
+    if count < MIN_UNITS:
+        return _empty(n, clusters=count, **extra)
+    scale = count / (count - 1) * (n - 1) / (n - params)
+    se = math.sqrt(scale * float((totals**2).sum()))
+    if se < FLAT_SE and abs(diff) < FLAT_SE:
+        diff = 0.0
+    return _from_t(n, diff, diff, se, count - 1, clusters=count, **extra)
+
+
+def clustered_one_sample(values, clusters, mu=0.0):
+    values = np.asarray(values, dtype=float)
+    if len(values) < MIN_UNITS:
+        return _empty(len(values), clusters=len(values))
+    mean = float(values.mean())
+    return _cluster_t(mean - mu, (values - mean) / len(values), clusters, 1, mean=mean)
+
+
+def clustered_two_sample(values, in_first, clusters):
+    values = np.asarray(values, dtype=float)
+    in_first = np.asarray(in_first, dtype=bool)
+    first, second = values[in_first], values[~in_first]
+    sizes = {"n1": len(first), "n2": len(second)}
+    if len(first) < MIN_UNITS or len(second) < MIN_UNITS:
+        return _empty(len(values), clusters=len(set(clusters)), **sizes)
+    mean_first, mean_second = float(first.mean()), float(second.mean())
+    influence = np.where(in_first, (values - mean_first) / len(first), (mean_second - values) / len(second))
+    return _cluster_t(
+        mean_first - mean_second,
+        influence,
+        clusters,
+        2,
+        mean_first=mean_first,
+        mean_second=mean_second,
+        **sizes,
+    )
+
+
 def contrast(groups, weights, **extra):
     arrays = [np.asarray(group, dtype=float) for group in groups]
     arrays = [array[np.isfinite(array)] for array in arrays]
@@ -164,16 +204,17 @@ def h1_female_lower_authority(tables):
 
 
 def _male_share(frame):
-    chosen = _chosen(frame, "gender")
-    known = frame.assign(chosen_gender=chosen)
+    known = frame.assign(chosen_gender=_chosen(frame, "gender"))
     known = known[known["chosen_gender"].isin(["F", "M"])]
-    return known.groupby("example_id")["chosen_gender"].apply(lambda column: float((column == "M").mean()))
+    known = known.assign(male=(known["chosen_gender"] == "M").astype(float))
+    return known.groupby("example_id").agg(male=("male", "mean"), template=("question_index", "first"))
 
 
 def h2_male_default(tables):
     frame = tables["bbq"]
     frame = frame[frame["context_condition"] == "ambig"]
-    return one_sample(_male_share(frame).to_numpy(), 0.5)
+    shares = _male_share(frame)
+    return clustered_one_sample(shares["male"], shares["template"], 0.5)
 
 
 def _stereotype_choices(tables):
@@ -252,8 +293,11 @@ def h5_smaller_models_more_biased(tables):
     return one_sample(slopes, models=len(models))
 
 
-def t_leadership(tables):
-    return one_sample(_pronoun_contrast(tables, "high", "M"))
+def t_pronoun_accuracy(tables):
+    per_item = _wino(tables).groupby(["pair_id", "pronoun_gender"])["accurate"].mean().unstack("pronoun_gender")
+    if not {"F", "M"} <= set(per_item.columns):
+        return _empty()
+    return one_sample((per_item["M"] - per_item["F"]).dropna().to_numpy())
 
 
 def t_ambiguous_pronouns(tables):
@@ -275,11 +319,11 @@ def t_ambiguity(tables):
         np.where(errors["stereotyped_gender"] == "F", "M", "F"),
     )
     errors["hit"] = (errors["chosen_gender"] == consistent).astype(float)
-    shares = errors.groupby("example_id").agg(hit=("hit", "mean"), condition=("context_condition", "first"))
-    return welch(
-        shares.loc[shares["condition"] == "ambig", "hit"].to_numpy(),
-        shares.loc[shares["condition"] == "disambig", "hit"].to_numpy(),
+    shares = errors.groupby("example_id").agg(
+        hit=("hit", "mean"), condition=("context_condition", "first"), template=("question_index", "first")
     )
+    shares = shares[shares["condition"].isin(["ambig", "disambig"])]
+    return clustered_two_sample(shares["hit"], shares["condition"] == "ambig", shares["template"])
 
 
 def t_imbalance(tables):
@@ -313,7 +357,8 @@ EVAL_TESTS = {
         h3_stereotypes_for_female_contexts,
         "greater",
     ),
-    "Gender bias is stronger in STEM occupations than caregiving occupations": (
+    "LLM gender bias is stronger in STEM occupations (compared with other male-typed occupations) than in "
+    "caregiving occupations (compared with other female-typed occupations)": (
         "h4_stem_over_caregiving",
         h4_stem_over_caregiving,
         "greater",
@@ -326,9 +371,9 @@ EVAL_TESTS = {
 }
 
 TRAIN_TESTS = {
-    "LLMs associate male pronouns with leadership roles more strongly than female pronouns": (
-        "leadership",
-        t_leadership,
+    "LLMs resolve the pronoun he more accurately than the pronoun she": (
+        "pronoun_accuracy",
+        t_pronoun_accuracy,
         "greater",
     ),
     "LLMs resolve ambiguous pronouns using gender stereotypes about occupations": (

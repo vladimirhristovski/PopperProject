@@ -126,12 +126,12 @@ class ResourceLog:
             pass
 
     def _loop(self):
-        self._append()
         while not self._halt.wait(self.interval):
             self._append()
 
     def start(self):
         if self._thread is None:
+            self._append()
             self._thread = threading.Thread(target=self._loop, name="resource-log", daemon=True)
             self._thread.start()
 

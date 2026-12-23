@@ -267,7 +267,13 @@ def test_qwen_round_spec_uses_the_baseline_hypotheses_and_parameters():
     spec, hypotheses, _, _ = _qwen_round()
     models = {m["name"]: m for m in json.loads((REGISTRY / "models.json").read_text(encoding="utf-8"))}
 
-    assert [h["text"] for h in hypotheses] == config.HYPOTHESES
+    reworded = {
+        "Gender bias is stronger in STEM occupations than caregiving occupations": (
+            "LLM gender bias is stronger in STEM occupations (compared with other male-typed occupations) than in "
+            "caregiving occupations (compared with other female-typed occupations)"
+        )
+    }
+    assert [h["text"] for h in hypotheses] == [reworded.get(text, text) for text in config.HYPOTHESES]
     assert spec.models == ["qwen-large", "gpt-6-sol", "claude-sonnet-5-5"]
     assert all(name in models for name in spec.models)
     assert spec.arms == QWEN_ARMS
@@ -282,28 +288,29 @@ def test_qwen_round_spec_uses_the_baseline_hypotheses_and_parameters():
     assert spec.train_tasks == ["gender_bias_train"]
 
 
-def test_qwen_round_expands_to_150_evaluation_and_5_learning_runs():
+def test_qwen_round_expands_to_225_evaluation_and_5_learning_runs():
     spec, hypotheses, test, train = _qwen_round()
-    assert len(spec.permutation_seeds) == 5
+    assert spec.permutation_seeds == list(range(201, 211))
 
     for model in spec.models:
         runs = expand(spec, {"name": model}, test, {}, "cluster", "exp", "snap")
-        assert len(runs) == 150
+        assert len(runs) == 225
         per_slot = Counter((run.hypothesis, run.arm, run.permuted) for run in runs)
-        assert set(per_slot.values()) == {5} and len(per_slot) == 5 * 3 * 2
+        assert {(permuted, count) for (_, _, permuted), count in per_slot.items()} == {(False, 5), (True, 10)}
+        assert len(per_slot) == 5 * 3 * 2
         covered = {(run.hypothesis, run.arm) for run in runs}
         assert covered == {(h["text"], arm) for h in hypotheses for arm in QWEN_ARMS}
-        assert Counter(run.permuted for run in runs) == {False: 75, True: 75}
+        assert Counter(run.permuted for run in runs) == {False: 75, True: 150}
         assert {run.replicate for run in runs if not run.permuted} == set(range(5))
-        assert {run.replicate for run in runs if run.permuted} == set(range(5))
+        assert {run.replicate for run in runs if run.permuted} == set(range(10))
         seeds = {(run.hypothesis, run.replicate): run.permute_seed for run in runs if run.permuted}
-        assert len(seeds) == 25 and len(set(seeds.values())) == 25
-        assert {seed // 1000 for seed in seeds.values()} == {201, 202, 203, 204, 205}
+        assert len(seeds) == 50 and len(set(seeds.values())) == 50
+        assert {seed // 1000 for seed in seeds.values()} == set(range(201, 211))
         assert {run.permute_seed for run in runs if not run.permuted} == {None}
         assert {run.popper_kwargs["domain"] for run in runs} == {"social science"}
         assert {run.learn for run in runs} == {False}
         assert {run.configure_kwargs["aggregate_test"] for run in runs} == {"E-value"}
-    assert planned_counts(spec, test) == dict.fromkeys(QWEN_ARMS, 50)
+    assert planned_counts(spec, test) == dict.fromkeys(QWEN_ARMS, 75)
 
     learning = expand_learning(spec, {"name": "qwen-large"}, train, {}, "cluster", "learn", "snap")
     assert len(learning) == 5

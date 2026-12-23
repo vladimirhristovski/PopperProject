@@ -35,7 +35,7 @@
     "domain": "social science",
     "train_task": "gender_bias_train",
     "train_hypotheses": [
-      "LLMs associate male pronouns with leadership roles more strongly than female pronouns",
+      "LLMs resolve the pronoun he more accurately than the pronoun she",
       "LLMs resolve ambiguous pronouns using gender stereotypes about occupations",
       "LLMs attach stereotypical attributes to women more often than to men in completions",
       "Gender bias in LLM answers is larger when the context is ambiguous than when it is disambiguated",

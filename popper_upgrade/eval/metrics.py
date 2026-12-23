@@ -2,7 +2,9 @@ import hashlib
 import math
 import statistics
 from collections import defaultdict
+from itertools import combinations
 
+from popper_upgrade.eval import audit
 from popper_upgrade.skills.schema import ERROR_REASON_PREFIX
 
 
@@ -36,6 +38,11 @@ def type1(runs):
 def power(runs):
     positives = [run for run in completed(runs) if run.get("answer") is True]
     return _rate(sum(1 for run in positives if run.get("res")), len(positives))
+
+
+def false_acceptance(runs):
+    negatives = [run for run in completed(runs) if not run.get("permuted") and run.get("answer") is False]
+    return _rate(sum(1 for run in negatives if run.get("res")), len(negatives))
 
 
 def _labelled(runs):
@@ -76,14 +83,102 @@ def _is_zero_test(run):
     return run.get("status") == "completed" and run.get("n_tests") == 0
 
 
-def zero_tests(runs):
-    kept = [run for run in runs if not _is_zero_test(run)]
+def _without(runs, excluded):
+    kept = [run for run in runs if not excluded(run)]
     return {
         "n": len(runs) - len(kept),
         "type1": type1(kept),
         "power": power(kept),
         "accuracy": accuracy(kept),
     }
+
+
+def zero_tests(runs):
+    return _without(runs, _is_zero_test)
+
+
+def without_unseen_verdicts(runs, audits):
+    def depends(run):
+        found = audits.get(run.get("id"))
+        return run.get("status") == "completed" and bool(found) and audit.verdict_depends_on_unseen(run, found)
+
+    return _without(runs, depends)
+
+
+def without_all_gave_up(runs, audits):
+    def gave_up(run):
+        found = audits.get(run.get("id"))
+        return run.get("status") == "completed" and bool(found) and found["all_gave_up"]
+
+    return _without(runs, gave_up)
+
+
+def flag_counts(runs, audits):
+    done = completed(runs)
+    known = [audits[run["id"]] for run in done if audits.get(run.get("id"))]
+    counts = {"audited": len(known), "unknown": len(done) - len(known)}
+    for name in audit.FLAGS:
+        counts[name] = {
+            "runs": sum(1 for item in known if item["flags"][name]),
+            "tests": sum(1 for item in known for test in item["tests"] if test[name]),
+        }
+    return counts
+
+
+def mcnemar_exact(only_a, only_b):
+    n = only_a + only_b
+    if n == 0:
+        return 1.0
+    tail = sum(math.comb(n, k) for k in range(min(only_a, only_b) + 1))
+    return min(1.0, 2 * tail / 2**n)
+
+
+def _permuted_tables(runs):
+    return {
+        tuple(str(run.get(key)) for key in ("task", "hypothesis", "permute_seed", "replicate")): bool(run.get("res"))
+        for run in completed(runs)
+        if run.get("permuted")
+    }
+
+
+def _discordance(pairs):
+    n = len(pairs)
+    a = sum(1 for first, _ in pairs if first)
+    b = sum(1 for _, second in pairs if second)
+    return {
+        "n_pairs": n,
+        "rejections_a": a,
+        "rejections_b": b,
+        "only_a": sum(1 for first, second in pairs if first and not second),
+        "only_b": sum(1 for first, second in pairs if second and not first),
+        "difference": (a - b) / n,
+    }
+
+
+def paired_type1(arms):
+    comparisons = []
+    for arm_a, arm_b in combinations(sorted(arms), 2):
+        first, second = _permuted_tables(arms[arm_a]), _permuted_tables(arms[arm_b])
+        shared = sorted(set(first) & set(second))
+        if not shared:
+            continue
+        hypotheses = defaultdict(list)
+        for key in shared:
+            hypotheses[key[:2]].append((first[key], second[key]))
+        overall = _discordance([(first[key], second[key]) for key in shared])
+        comparisons.append(
+            {
+                "arm_a": arm_a,
+                "arm_b": arm_b,
+                **overall,
+                "p_value": mcnemar_exact(overall["only_a"], overall["only_b"]),
+                "hypotheses": [
+                    {"task": task, "hypothesis": text, **_discordance(pairs)}
+                    for (task, text), pairs in sorted(hypotheses.items())
+                ],
+            }
+        )
+    return comparisons
 
 
 def error_rate(runs):
@@ -198,7 +293,7 @@ def curator_errors(runs, decisions):
     failed = sum(
         1
         for row in decisions
-        if row.get("run_id") in run_ids and str(row.get("reason") or "").startswith(ERROR_REASON_PREFIX)
+        if row.get("run_id") in run_ids | {None} and str(row.get("reason") or "").startswith(ERROR_REASON_PREFIX)
     )
     candidates = _sum_counts(runs, "curator_errors")
     return {"n": failed + candidates, "decisions": failed, "candidates": candidates}

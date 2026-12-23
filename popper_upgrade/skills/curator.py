@@ -35,8 +35,8 @@ Approve only if all five criteria hold. Give a short reason that names the faile
 
 
 class CuratorVerdict(BaseModel):
-    approved: bool = Field(description="whether the skill is approved")
     reason: str = Field(description="short reason naming any failed criteria")
+    approved: bool = Field(description="whether the skill is approved")
     data_compatible: bool = Field(description="required data exists in the described datasets")
     domain_fit: bool = Field(description="skill fits the domain and hypothesis")
     statistically_valid: bool = Field(description="test is well specified and statistically sound")

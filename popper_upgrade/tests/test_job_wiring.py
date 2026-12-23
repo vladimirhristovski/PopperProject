@@ -241,6 +241,7 @@ def test_worker_shares_curation_decisions_through_the_bundle_directory(tmp_path,
     monkeypatch.setattr(worker.common, "_load_config", lambda: SimpleNamespace(DATA_DIR=tmp_path))
     monkeypatch.setattr(worker, "Embedder", FakeEmbedder)
     monkeypatch.setattr(worker, "server_responding", lambda port: False)
+    monkeypatch.setattr("popper_upgrade.eval.run_experiment.SERVER_PATIENCE_S", 0)
     args = SimpleNamespace(
         part_dir=str(part),
         library=str(tmp_path / "snap.json"),
